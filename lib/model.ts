@@ -231,11 +231,12 @@ export interface CategoryTokenStats {
   byCategory: Map<string, { n: number; token: number; baseRate: number }>;
 }
 
-export function categoryTokenStats(snapshot: Snapshot): CategoryTokenStats {
-  const tokenTotal = snapshot.protocols.filter((p) => !recordsNoToken(p)).length;
-  const globalShare = tokenTotal / snapshot.protocols.length;
+export function categoryTokenStats(snapshot: Snapshot, excludeSlug?: string): CategoryTokenStats {
+  const pool = snapshot.protocols.filter((p) => p.slug !== excludeSlug);
+  const tokenTotal = pool.filter((p) => !recordsNoToken(p)).length;
+  const globalShare = tokenTotal / pool.length;
   const counts = new Map<string, { n: number; token: number }>();
-  for (const p of snapshot.protocols) {
+  for (const p of pool) {
     const key = p.category ?? 'Other';
     const c = counts.get(key) ?? { n: 0, token: 0 };
     c.n += 1;
@@ -426,6 +427,140 @@ export function validateModel(snapshot: Snapshot): Validation {
       }))
       .sort((a, b) => b.n - a.n || a.category.localeCompare(b.category)),
   };
+}
+
+// --- Odds validation, accounting, bootstrap (v4) -----------------------
+// Token odds are validated against the only outcome one snapshot holds:
+// whether a protocol records a token. Leave-one-out over all 758
+// protocols: each protocol is removed from its category base rate and
+// the snapshot-wide share, its odds are predicted with the same
+// adjustments the board uses, and the prediction is scored against its
+// recorded status with Brier and AUC. This validates discrimination on
+// recorded status, not a future launch date, and the dashboard says so.
+export interface OddsValidation {
+  n: number;
+  positives: number;
+  brier: number;
+  base_brier: number;
+  auc: number;
+  calibration: { decile: number; n: number; predicted: number; observed: number }[];
+}
+
+export function validateOdds(snapshot: Snapshot): OddsValidation {
+  const scored: { p: number; y: number }[] = [];
+  for (const proto of snapshot.protocols) {
+    const stats = categoryTokenStats(snapshot, proto.slug);
+    const { odds } = tokenOdds(proto, snapshot, stats);
+    scored.push({ p: odds, y: recordsNoToken(proto) ? 0 : 1 });
+  }
+  const positives = scored.filter((s) => s.y === 1).length;
+  const baseRate = positives / scored.length;
+  const brier = scored.reduce((a, s) => a + (s.p - s.y) ** 2, 0) / scored.length;
+  const baseBrier = scored.reduce((a, s) => a + (baseRate - s.y) ** 2, 0) / scored.length;
+  const pos = scored.filter((s) => s.y === 1).map((s) => s.p);
+  const neg = scored.filter((s) => s.y === 0).map((s) => s.p);
+  let wins = 0;
+  for (const a of pos) for (const b of neg) wins += a > b ? 1 : a === b ? 0.5 : 0;
+  const calibration = Array.from({ length: 10 }, (_, d) => {
+    const bin = scored.filter((s) => Math.min(9, Math.floor(s.p * 10)) === d);
+    return {
+      decile: d,
+      n: bin.length,
+      predicted: bin.length ? bin.reduce((a, s) => a + s.p, 0) / bin.length : 0,
+      observed: bin.length ? bin.reduce((a, s) => a + s.y, 0) / bin.length : 0,
+    };
+  }).filter((b) => b.n > 0);
+  return {
+    n: scored.length, positives, brier, base_brier: baseBrier,
+    auc: wins / (pos.length * neg.length), calibration,
+  };
+}
+
+// Every protocol in the snapshot is accounted for in one of three
+// buckets that sum to the snapshot total: ranked on the board, records
+// a token (the peer set), or set aside by the candidate filter with the
+// reason counted. Nothing is silently dropped.
+export interface Accounting {
+  total: number;
+  ranked: number;
+  with_token: number;
+  set_aside: number;
+  set_aside_reasons: Record<string, number>;
+}
+
+export function accounting(snapshot: Snapshot, rows: Row[]): Accounting {
+  const ranked = new Set(rows.map((r) => r.slug));
+  const reasons: Record<string, number> = {};
+  let withToken = 0;
+  let setAside = 0;
+  for (const p of snapshot.protocols) {
+    if (ranked.has(p.slug)) continue;
+    if (!recordsNoToken(p)) { withToken += 1; continue; }
+    setAside += 1;
+    const reason = p.category !== null && EXCLUDED_CATEGORIES.has(p.category)
+      ? `excluded category (${p.category})`
+      : EXCHANGE_PREFIXES.some((x) => p.name.startsWith(x)) ? 'exchange product'
+      : VERSION_TAIL.test(p.name) ? 'version of a traded protocol'
+      : WRAPPED_WORD.test(p.name) ? 'wrapped or staked product'
+      : 'other filter';
+    reasons[reason] = (reasons[reason] ?? 0) + 1;
+  }
+  return {
+    total: snapshot.protocols.length,
+    ranked: rows.length,
+    with_token: withToken,
+    set_aside: setAside,
+    set_aside_reasons: reasons,
+  };
+}
+
+// Bootstrap rank ranges: resample the peer ratios with replacement
+// (seeded, deterministic), refit each category multiple the same way
+// valueProtocol does, recompute implied values and ranks, and report
+// the p10 to p90 rank range per row over 200 refits. Odds are held at
+// their board values; the range isolates peer-multiple uncertainty.
+export function bootstrapRankRanges(
+  snapshot: Snapshot, rows: Row[], reps = 200,
+): Map<string, { p10: number; p50: number; p90: number }> {
+  let seed = 20261213;
+  const rand = () => {
+    seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const peers = peerStats(snapshot);
+  const resampleMedian = (ratios: number[]) => {
+    if (!ratios.length) return peers.globalMedian;
+    const drawn = ratios.map(() => ratios[Math.floor(rand() * ratios.length)]!);
+    return median(drawn);
+  };
+  const ranks = new Map<string, number[]>(rows.map((r) => [r.slug, []]));
+  for (let rep = 0; rep < reps; rep++) {
+    const globalMedian = resampleMedian(peers.globalRatios);
+    const catMedian = new Map<string, number>();
+    for (const [cat, s] of peers.byCategory) catMedian.set(cat, resampleMedian(s.ratios));
+    const valued = rows.map((r) => {
+      const weight = r.peer_count / (r.peer_count + 8);
+      const multiple = clamp(
+        weight * (catMedian.get(r.category) ?? globalMedian) + (1 - weight) * globalMedian,
+        0.03, 0.5,
+      );
+      const launch = r.tvl_usd * multiple * r.momentum * r.maturity * r.breadth;
+      return { slug: r.slug, implied: launch * r.odds };
+    }).sort((a, b) => b.implied - a.implied || a.slug.localeCompare(b.slug));
+    valued.forEach((v, i) => ranks.get(v.slug)!.push(i + 1));
+  }
+  const out = new Map<string, { p10: number; p50: number; p90: number }>();
+  for (const [slug, list] of ranks) {
+    const sorted = [...list].sort((a, b) => a - b);
+    out.set(slug, {
+      p10: Math.round(quantile(sorted, 0.1)),
+      p50: Math.round(quantile(sorted, 0.5)),
+      p90: Math.round(quantile(sorted, 0.9)),
+    });
+  }
+  return out;
 }
 
 // Farm plans are generated per protocol from its category, chains, size
