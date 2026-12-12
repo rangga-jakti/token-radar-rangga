@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildBoard, boardIssue, parseSnapshot, peerStats } from './lib/model.ts';
+import { buildBoard, boardIssue, FARM_ASSUMPTIONS, parseSnapshot, peerStats, validateModel } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -33,17 +33,42 @@ const rows = buildBoard(snapshot);
 const issue = boardIssue(rows, snapshot);
 if (issue !== null) throw new Error(`board refused: ${issue}`);
 const peers = peerStats(snapshot);
+const validation = validateModel(snapshot);
 
 mkdirSync(outDir, { recursive: true });
 
+const round4 = (x: number) => Number(x.toFixed(4));
 const board = {
-  title: 'Token Radar: implied value of protocols that record no token',
+  title: 'Token Radar: probability-weighted implied value of protocols that record no token',
   as_of: snapshot.as_of,
   source: snapshot.source,
   floor_usd: snapshot.floor_usd,
-  method: 'implied = TVL x shrunk category peer mcap/TVL median x dampened 7d momentum x maturity x chain breadth; token-bearing protocols are peers only, never rows',
-  global_peer_median: Number(peers.globalMedian.toFixed(4)),
+  method: 'launch value = TVL x shrunk category peer mcap/TVL median x dampened 7d momentum x maturity x chain breadth, band from peer interquartile range; token odds = shrunk category token-bearing share with size, age, breadth and momentum log-odds adjustments; implied_value_usd = launch value x token odds; token-bearing protocols are peers only, never rows',
+  global_peer_median: round4(peers.globalMedian),
   global_peer_count: peers.globalPeers,
+  validation: {
+    method: 'leave-one-out over token-bearing peers (positive mcap, TVL >= $20M): each peer removed, peer stats rebuilt, market cap predicted with the board launch-value estimator',
+    n: validation.n,
+    covered: validation.covered,
+    coverage: round4(validation.coverage),
+    median_abs_log_error: round4(validation.median_abs_log_error),
+    typical_factor: round4(validation.typical_factor),
+    within_2x: validation.within_2x,
+    within_2x_share: round4(validation.within_2x_share),
+    median_actual_over_predicted: round4(validation.median_actual_over_predicted),
+    by_category: validation.by_category.map((s) => ({
+      category: s.category, n: s.n, covered: s.covered,
+      coverage: round4(s.coverage),
+      median_abs_log_error: round4(s.median_abs_log_error),
+    })),
+    note: 'Validates the launch-value estimator and its band. Token odds have no held-out outcome in one snapshot and are not claimed validated.',
+  },
+  farm_assumptions: FARM_ASSUMPTIONS,
+  verdict_counts: {
+    farm: rows.filter((r) => r.verdict === 'farm').length,
+    watch: rows.filter((r) => r.verdict === 'watch').length,
+    skip: rows.filter((r) => r.verdict === 'skip').length,
+  },
   rows: rows.map((r) => ({
     slug: r.slug,
     name: r.name,
@@ -56,10 +81,19 @@ const board = {
     change_7d: r.change_7d,
     age_days: r.age_days,
     watchlist: r.watchlist,
-    multiple: Number(r.multiple.toFixed(4)),
-    confidence: r.confidence,
+    launch_value_usd: r.launch_value_usd,
+    launch_low_usd: r.launch_low_usd,
+    launch_high_usd: r.launch_high_usd,
+    token_odds: round4(r.odds),
+    category_base_rate: round4(r.base_rate),
+    category_protocols: r.category_n,
+    category_token_bearing: r.category_token,
     low_usd: r.low_usd,
     high_usd: r.high_usd,
+    multiple: round4(r.multiple),
+    verdict: r.verdict,
+    ev_per_hour_usd: r.ev_per_hour_usd,
+    farm_economics: r.farm,
   })),
 };
 writeFileSync(join(outDir, 'board.json'), JSON.stringify(board, null, 1) + '\n');
@@ -83,23 +117,47 @@ copyTree(join(here, 'dashboard'), join(outDir, 'dashboard'));
 const shots = copyTree(join(here, 'screenshots'), join(outDir, 'screenshots'));
 
 // Compact tuples keep the generated data file small enough that the
-// dossier text still shows the whole dashboard source.
-// [slug, name, category, chains, tvl, change7d, ageDays, watch, implied,
-//  low, high, multiple, peerMedian, peerCount, momentum, maturity,
-//  breadth, confidence]
+// dossier text still shows the whole dashboard source. Money fields are
+// in thousands of dollars (suffix K in app.js decodeRow).
+// [slug, name, categoryIndex, chains, tvlK, change7d, ageDays, watch,
+//  impliedK, lowK, highK, launchK, oddsPct, basePct, categoryN,
+//  categoryToken, multiple, peerMedian, peerCount, momentum, maturity,
+//  breadth, verdictCode, evPerHour, grossEv, netEv, capital, gas,
+//  weeks, hours, eligibleWallets, opportunityCost, riskCharge]
+const K = (x: number) => Math.round(x / 1000);
+const categoryIndex = new Map([...new Set(rows.map((r) => r.category))].sort().map((c, i) => [c, i]));
 const data = {
   asOf: snapshot.as_of,
   floor: snapshot.floor_usd,
   globalMedian: Number(peers.globalMedian.toFixed(4)),
   globalPeers: peers.globalPeers,
   protocols: snapshot.protocols.length,
+  categories: [...new Set(rows.map((r) => r.category))].sort(),
+  validation: {
+    n: validation.n,
+    covered: validation.covered,
+    coverage: Number(validation.coverage.toFixed(3)),
+    medianAbsLogError: Number(validation.median_abs_log_error.toFixed(3)),
+    typicalFactor: Number(validation.typical_factor.toFixed(2)),
+    within2x: validation.within_2x,
+    medianRatio: Number(validation.median_actual_over_predicted.toFixed(2)),
+    byCategory: validation.by_category.map((s) => [
+      s.category, s.n, s.covered, Number(s.median_abs_log_error.toFixed(2)),
+    ]),
+  },
   rows: rows.map((r) => [
-    r.slug, r.name, r.category, r.chains.join('|'), r.tvl_usd,
-    r.change_7d, r.age_days, r.watchlist ? 1 : 0, r.implied_value_usd,
-    r.low_usd, r.high_usd, Number(r.multiple.toFixed(3)),
-    Number(r.peer_median.toFixed(3)), r.peer_count,
-    Number(r.momentum.toFixed(3)), Number(r.maturity.toFixed(3)),
-    Number(r.breadth.toFixed(3)), r.confidence,
+    r.slug, r.name, categoryIndex.get(r.category), r.chains.join('|'), K(r.tvl_usd),
+    r.change_7d === null ? null : Number(r.change_7d.toFixed(1)), r.age_days, r.watchlist ? 1 : 0, K(r.implied_value_usd),
+    K(r.low_usd), K(r.high_usd), K(r.launch_value_usd),
+    Math.round(r.odds * 100), Math.round(r.base_rate * 100),
+    r.category_n, r.category_token,
+    Number(r.multiple.toFixed(3)), Number(r.peer_median.toFixed(3)), r.peer_count,
+    Number(r.momentum.toFixed(2)), Number(r.maturity.toFixed(2)),
+    Number(r.breadth.toFixed(2)),
+    r.verdict === 'farm' ? 2 : r.verdict === 'watch' ? 1 : 0,
+    Math.round(r.ev_per_hour_usd), r.farm.gross_ev_usd, r.farm.net_ev_usd,
+    r.farm.capital_usd, r.farm.gas_usd, r.farm.weeks, r.farm.hours,
+    r.farm.eligible_wallets, r.farm.opportunity_cost_usd, r.farm.risk_charge_usd,
   ]),
 };
 writeFileSync(
@@ -121,4 +179,4 @@ writeFileSync(
   }),
 );
 
-console.log(`token radar: ${rows.length} rows, watchlist ${rows.filter((r) => r.watchlist).length}/${snapshot.watchlist.length}, top ${rows[0]!.name} $${rows[0]!.implied_value_usd.toLocaleString('en-US')}`);
+console.log(`token radar: ${rows.length} rows, watchlist ${rows.filter((r) => r.watchlist).length}/${snapshot.watchlist.length}, top ${rows[0]!.name} $${rows[0]!.implied_value_usd.toLocaleString('en-US')}, LOO coverage ${validation.covered}/${validation.n}, verdicts farm ${board.verdict_counts.farm} watch ${board.verdict_counts.watch} skip ${board.verdict_counts.skip}`);
