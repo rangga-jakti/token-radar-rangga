@@ -12,7 +12,7 @@
     <div class="mark" aria-hidden="true"><span></span></div>
     <div>
       <h1>Token Radar</h1>
-      <p>Implied token value for protocols that record no token yet</p>
+      <p>Launch value x token odds, for protocols that record no token yet</p>
     </div>
   </div>
   <div class="headstats" id="headstats"></div>
@@ -20,13 +20,27 @@
 
 <section class="method" aria-label="Valuation method">
   <div class="formula">
-    <strong>Implied value</strong> = TVL &times; category multiple &times; momentum &times; maturity &times; chain breadth
+    <strong>Implied value</strong> = launch value &times; token odds
+    <span class="formula-note">launch value = TVL &times; category multiple &times; momentum &times; maturity &times; chain breadth</span>
   </div>
-  <p>Category multiple is the median market-cap-to-TVL of token-bearing peers in the same category,
-  shrunk toward the global peer median when a category has few traded peers. Momentum dampens the
-  7-day TVL change, maturity discounts young TVL, breadth adds a capped premium per extra chain.
-  Protocols whose token already trades are peers only, never board rows. Watchlist means TVL at or
-  above the $50M floor with no token recorded; the board also ranks early protocols below the floor.</p>
+  <p>Launch value is what a token would be worth if it launched on today's record: the category
+  multiple is the median market-cap-to-TVL of token-bearing peers in the same category, shrunk toward the
+  global peer median when a category has few traded peers, and the band is the peer interquartile range.
+  Token odds start from the category's token-bearing share in this snapshot, shrunk toward the snapshot-wide
+  share, then adjust in log-odds for size, age, chain breadth and momentum. Every row shows launch value,
+  odds, and their product separately. Traded protocols are peers only, never rows. Watchlist is the $50M
+  floor with no token recorded; early protocols below it are ranked beside it.</p>
+  <div class="validation" id="validation" aria-label="Held-out validation"></div>
+  <div class="audit" id="audit" aria-label="Data audit"></div>
+</section>
+
+<section class="quadrant" aria-label="Odds versus farm EV quadrant">
+  <div class="qhead">
+    <h2>Where the farm edge is</h2>
+    <p>Token odds (x) against farm EV per hour (y, log scale). Green dots clear both
+    farm gates: odds 40%+ and $25/hr+. Click a dot to open that protocol.</p>
+  </div>
+  <div id="chart"></div>
 </section>
 
 <section class="controls" aria-label="Filters">
@@ -46,6 +60,14 @@
       <option value="early">Early radar (below floor)</option>
     </select>
   </label>
+  <label>Farm verdict
+    <select id="verdict">
+      <option value="">Farm + watch + skip</option>
+      <option value="farm">Farm only</option>
+      <option value="watch">Watch only</option>
+      <option value="skip">Skip only</option>
+    </select>
+  </label>
   <label>Min TVL
     <select id="mintvl">
       <option value="0">Any TVL</option>
@@ -61,11 +83,15 @@
       <option value="tvl">TVL</option>
       <option value="growth">7-day growth</option>
       <option value="age">Time with no token</option>
-      <option value="confidence">Confidence</option>
+      <option value="launch">Launch value</option>
+      <option value="odds">Token odds</option>
+      <option value="evh">Farm EV per hour</option>
       <option value="multiple">Category multiple</option>
     </select>
   </label>
   <label class="check"><input id="growing" type="checkbox"> Growing TVL only</label>
+  <button id="topfarm" type="button">Top farm picks</button>
+  <button id="fullboard" type="button">Full board (197)</button>
   <button id="reset" type="button">Reset</button>
 </section>
 
@@ -79,19 +105,19 @@
       <table>
         <thead>
           <tr>
-            <th>#</th><th>Protocol</th><th>Category</th><th>Chains</th>
-            <th class="num">TVL</th><th class="num">7d</th><th class="num">Age</th>
-            <th class="num">Multiple</th><th class="num">Implied value</th>
-            <th>Confidence</th>
+            <th>#</th><th>Protocol</th>
+            <th class="num">TVL / 7d</th><th class="num">Age</th>
+            <th class="num">Token odds</th><th class="num">Launch value</th>
+            <th class="num">Implied value</th><th>Farm verdict</th>
           </tr>
         </thead>
         <tbody id="rows"></tbody>
       </table>
     </div>
-    <p class="foot">Snapshot: DefiLlama protocols fetched once by the house; every figure on this page
-    derives from that sealed snapshot. Implied value is this radar's claim about what a token would
-    be worth if the protocol's record stayed as it is. It is not a prediction that a token will launch,
-    and farming always risks the capital you deposit.</p>
+    <p class="foot">Every figure derives from the sealed DefiLlama snapshot. Launch value assumes the record stays as it is; token odds are
+    eventual-launch odds from peer base rates, not a launch date. Farm EV assumes an 8% airdrop pool,
+    eligible wallets scaling with the square root of TVL, and the costs shown in each detail view.
+    Farming always risks the capital you deposit.</p>
   </main>
 
   <aside class="detail" id="detail" aria-label="Protocol detail"></aside>
