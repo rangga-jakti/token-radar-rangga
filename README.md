@@ -1,4 +1,4 @@
-# Token Radar
+# Token Radar v4: launch value x peer token odds, both held-out tested, 758 accounted, bootstrap rank ranges, net-per-hour farm verdicts
 
 [![make.fun Token Radar](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/rangga-jakti/token-radar-rangga/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
@@ -43,9 +43,21 @@ interquartile band covered the real market cap for 33 of 74 peers
 error is 1.25, a typical miss of 3.5x; 22 of 74 predictions land
 within 2x; median actual over predicted is 1.03x, so the estimator is
 centred but wide, and the band says so. Per-category slices are on the
-dashboard and in `board.json`. This validates launch value and its
-band; token odds have no held-out outcome in a single snapshot and are
-not claimed validated.
+dashboard and in `board.json`. A log-log size-curve alternative was
+tested the same way and rejected: typical miss 3.69x to 3.78x against
+3.49x for the category median, so the median stays.
+
+Token odds are validated leave-one-out over all 758 snapshot
+protocols: each protocol is removed from its category base rate, its
+odds predicted with the board adjustments, and scored against whether
+it records a token. Brier 0.221 against 0.248 for the base rate, AUC
+0.681, with per-decile calibration in `board.json`. That validates
+discrimination on recorded token status, not a future launch date.
+
+Every protocol is accounted for: 758 = 197 ranked + 416 with a token
+(the peer set) + 145 set aside by the candidate filter, with reasons
+counted on the dashboard. Rank ranges are p10 to p90 over 200 seeded
+bootstrap refits of the peer multiples, shown on every row.
 
 The dashboard is static and offline: a sortable, filterable board
 (category, chain, segment, farm verdict, TVL, growth), a detail view

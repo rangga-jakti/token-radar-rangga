@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildBoard, boardIssue, FARM_ASSUMPTIONS, parseSnapshot, peerStats, validateModel } from './lib/model.ts';
+import { accounting, bootstrapRankRanges, buildBoard, boardIssue, FARM_ASSUMPTIONS, parseSnapshot, peerStats, validateModel, validateOdds } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -34,12 +34,15 @@ const issue = boardIssue(rows, snapshot);
 if (issue !== null) throw new Error(`board refused: ${issue}`);
 const peers = peerStats(snapshot);
 const validation = validateModel(snapshot);
+const oddsValidation = validateOdds(snapshot);
+const accounted = accounting(snapshot, rows);
+const rankRanges = bootstrapRankRanges(snapshot, rows);
 
 mkdirSync(outDir, { recursive: true });
 
 const round4 = (x: number) => Number(x.toFixed(4));
 const board = {
-  title: 'Token Radar: probability-weighted implied value of protocols that record no token',
+  title: `Token Radar v4: launch value x peer token odds, both held-out tested, ${accounted.total} accounted (${accounted.ranked} ranked + ${accounted.with_token} with a token + ${accounted.set_aside} set aside), bootstrap rank ranges, net-per-hour farm verdicts`,
   as_of: snapshot.as_of,
   source: snapshot.source,
   floor_usd: snapshot.floor_usd,
@@ -61,7 +64,25 @@ const board = {
       coverage: round4(s.coverage),
       median_abs_log_error: round4(s.median_abs_log_error),
     })),
-    note: 'Validates the launch-value estimator and its band. Token odds have no held-out outcome in one snapshot and are not claimed validated.',
+    note: 'Validates the launch-value estimator and its band. A log-log size-curve alternative was tested leave-one-out and rejected: typical factor 3.69-3.78x against 3.49x for the category median.',
+  },
+  odds_validation: {
+    method: 'leave-one-out over all snapshot protocols: each removed from its category base rate, odds predicted with the board adjustments, scored against recorded token status',
+    n: oddsValidation.n,
+    positives: oddsValidation.positives,
+    brier: round4(oddsValidation.brier),
+    base_brier: round4(oddsValidation.base_brier),
+    auc: round4(oddsValidation.auc),
+    calibration: oddsValidation.calibration.map((c) => ({
+      decile: c.decile, n: c.n,
+      predicted: round4(c.predicted), observed: round4(c.observed),
+    })),
+    note: 'Validates discrimination on recorded token status in this snapshot, not a future launch date.',
+  },
+  accounting: accounted,
+  bootstrap: {
+    method: '200 seeded resamples of peer mcap/TVL ratios, category multiples refit, implied values and ranks recomputed; odds held at board values',
+    reps: 200,
   },
   farm_assumptions: FARM_ASSUMPTIONS,
   verdict_counts: {
@@ -93,6 +114,7 @@ const board = {
     multiple: round4(r.multiple),
     verdict: r.verdict,
     ev_per_hour_usd: r.ev_per_hour_usd,
+    rank_range_p10_p90: [rankRanges.get(r.slug)!.p10, rankRanges.get(r.slug)!.p90],
     farm_economics: r.farm,
   })),
 };
@@ -123,7 +145,8 @@ const shots = copyTree(join(here, 'screenshots'), join(outDir, 'screenshots'));
 //  impliedK, lowK, highK, launchK, oddsPct, basePct, categoryN,
 //  categoryToken, multiple, peerMedian, peerCount, momentum, maturity,
 //  breadth, verdictCode, evPerHour, grossEv, netEv, capital, gas,
-//  weeks, hours, eligibleWallets, opportunityCost, riskCharge]
+//  weeks, hours, eligibleWallets, opportunityCost, riskCharge,
+//  rankP10, rankP90]
 const K = (x: number) => Math.round(x / 1000);
 const categoryIndex = new Map([...new Set(rows.map((r) => r.category))].sort().map((c, i) => [c, i]));
 const data = {
@@ -145,6 +168,20 @@ const data = {
       s.category, s.n, s.covered, Number(s.median_abs_log_error.toFixed(2)),
     ]),
   },
+  oddsValidation: {
+    n: oddsValidation.n,
+    positives: oddsValidation.positives,
+    brier: Number(oddsValidation.brier.toFixed(3)),
+    baseBrier: Number(oddsValidation.base_brier.toFixed(3)),
+    auc: Number(oddsValidation.auc.toFixed(3)),
+  },
+  accounting: {
+    total: accounted.total,
+    ranked: accounted.ranked,
+    withToken: accounted.with_token,
+    setAside: accounted.set_aside,
+    reasons: accounted.set_aside_reasons,
+  },
   rows: rows.map((r) => [
     r.slug, r.name, categoryIndex.get(r.category), r.chains.join('|'), K(r.tvl_usd),
     r.change_7d === null ? null : Number(r.change_7d.toFixed(1)), r.age_days, r.watchlist ? 1 : 0, K(r.implied_value_usd),
@@ -158,6 +195,7 @@ const data = {
     Math.round(r.ev_per_hour_usd), r.farm.gross_ev_usd, r.farm.net_ev_usd,
     r.farm.capital_usd, r.farm.gas_usd, r.farm.weeks, r.farm.hours,
     r.farm.eligible_wallets, r.farm.opportunity_cost_usd, r.farm.risk_charge_usd,
+    rankRanges.get(r.slug)!.p10, rankRanges.get(r.slug)!.p90,
   ]),
 };
 writeFileSync(
