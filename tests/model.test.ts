@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { boardIssue, buildBoard, categoryTokenStats, farmEconomics, isCandidate, parseSnapshot, peerStats, tokenOdds, validateModel } from '../lib/model.ts';
+import { accounting, bootstrapRankRanges, boardIssue, buildBoard, categoryTokenStats, farmEconomics, isCandidate, parseSnapshot, peerStats, tokenOdds, validateModel, validateOdds } from '../lib/model.ts';
 
 const snapshot = parseSnapshot(readFileSync(
   new URL('../../token-radar-kit-work/token-radar-01-kit/input/snapshot.json', import.meta.url),
@@ -152,4 +152,41 @@ test('farm economics respond to odds and launch value in the right direction', (
   assert.ok(high.gross_ev_usd > low.gross_ev_usd);
   assert.ok(bigger.gross_ev_usd > high.gross_ev_usd);
   assert.ok(high.ev_per_hour_usd > low.ev_per_hour_usd);
+});
+
+test('odds validation is leave-one-out over the whole snapshot and beats the base rate', () => {
+  const v = validateOdds(snapshot);
+  assert.equal(v.n, snapshot.protocols.length);
+  assert.ok(v.positives > 0 && v.positives < v.n);
+  assert.ok(v.brier > 0 && v.brier < 0.25, `brier ${v.brier}`);
+  assert.ok(v.brier < v.base_brier, `brier ${v.brier} vs base ${v.base_brier}`);
+  assert.ok(v.auc > 0.5 && v.auc <= 1, `auc ${v.auc}`);
+  assert.equal(v.calibration.reduce((a, c) => a + c.n, 0), v.n);
+  for (const c of v.calibration) {
+    assert.ok(c.predicted >= 0 && c.predicted <= 1);
+    assert.ok(c.observed >= 0 && c.observed <= 1);
+  }
+  assert.deepEqual(validateOdds(snapshot), v);
+});
+
+test('accounting partitions every snapshot protocol exactly once', () => {
+  const rows = buildBoard(snapshot);
+  const a = accounting(snapshot, rows);
+  assert.equal(a.total, snapshot.protocols.length);
+  assert.equal(a.ranked, rows.length);
+  assert.equal(a.ranked + a.with_token + a.set_aside, a.total);
+  const reasonTotal = Object.values(a.set_aside_reasons).reduce((x, y) => x + y, 0);
+  assert.equal(reasonTotal, a.set_aside);
+});
+
+test('bootstrap rank ranges are deterministic and bracket sensibly', () => {
+  const rows = buildBoard(snapshot);
+  const ranges = bootstrapRankRanges(snapshot, rows);
+  assert.equal(ranges.size, rows.length);
+  for (const row of rows) {
+    const r = ranges.get(row.slug)!;
+    assert.ok(r.p10 >= 1 && r.p10 <= r.p50 && r.p50 <= r.p90, row.slug);
+    assert.ok(r.p90 <= rows.length, row.slug);
+  }
+  assert.deepEqual(bootstrapRankRanges(snapshot, rows), ranges);
 });
