@@ -1,7 +1,16 @@
 // Token Radar model: every number below is derived from the sealed
 // DefiLlama snapshot alone. No hardcoded protocol names, no network.
 //
-// Implied value = TVL x category multiple x momentum x maturity x breadth
+// Two stages, kept separate everywhere a reader sees them:
+//   launch value  = what a token would be worth if it launched with the
+//                   protocol's record as it is (peer-multiple model below)
+//   token odds    = a peer-model probability that a token eventually
+//                   launches, from the category's token-bearing share in
+//                   this snapshot plus documented adjustments
+//   implied value = launch value x token odds (probability-weighted;
+//                   this is the board's ranking value)
+//
+// Launch value = TVL x category multiple x momentum x maturity x breadth
 //   category multiple: median mcap/TVL of token-bearing peers in the same
 //     category (TVL >= $20M, ratios winsorized), shrunk toward the global
 //     peer median by peer count, then capped. Categories with no traded
@@ -56,9 +65,35 @@ export interface Row {
   momentum: number;
   maturity: number;
   breadth: number;
-  confidence: number;
+  launch_value_usd: number;
+  launch_low_usd: number;
+  launch_high_usd: number;
+  odds: number;
+  base_rate: number;
+  category_n: number;
+  category_token: number;
   low_usd: number;
   high_usd: number;
+  verdict: Verdict;
+  ev_per_hour_usd: number;
+  farm: FarmEconomics;
+}
+
+export type Verdict = 'farm' | 'watch' | 'skip';
+
+export interface FarmEconomics {
+  capital_usd: number;
+  gas_usd: number;
+  weeks: number;
+  hours: number;
+  eligible_wallets: number;
+  airdrop_pool_usd: number;
+  gross_ev_usd: number;
+  opportunity_cost_usd: number;
+  risk_charge_usd: number;
+  net_ev_usd: number;
+  ev_per_hour_usd: number;
+  verdict: Verdict;
 }
 
 const EXCLUDED_CATEGORIES = new Set([
@@ -92,14 +127,21 @@ function median(xs: number[]): number {
 export interface PeerStats {
   globalMedian: number;
   globalPeers: number;
-  byCategory: Map<string, { median: number; count: number }>;
+  globalRatios: number[];
+  byCategory: Map<string, { median: number; count: number; ratios: number[] }>;
 }
 
-export function peerStats(snapshot: Snapshot): PeerStats {
+// Peers are protocols with a positive recorded market cap and at least
+// $20M TVL. Zero or negative market caps in the snapshot are data gaps,
+// not valuations, so they never enter a multiple. excludeSlug supports
+// leave-one-out validation: the held-out peer is removed from its own
+// category set and from the global set before it is predicted.
+export function peerStats(snapshot: Snapshot, excludeSlug?: string): PeerStats {
   const ratios = new Map<string, number[]>();
   const all: number[] = [];
   for (const p of snapshot.protocols) {
-    if (p.mcap_usd === null || p.tvl_usd < 20_000_000) continue;
+    if (p.slug === excludeSlug) continue;
+    if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd < 20_000_000) continue;
     const ratio = clamp(p.mcap_usd / p.tvl_usd, 0.005, 3);
     if (p.tvl_usd >= 50_000_000) all.push(ratio);
     const key = p.category ?? 'Other';
@@ -107,9 +149,21 @@ export function peerStats(snapshot: Snapshot): PeerStats {
     list.push(ratio);
     ratios.set(key, list);
   }
-  const byCategory = new Map<string, { median: number; count: number }>();
-  for (const [key, list] of ratios) byCategory.set(key, { median: median(list), count: list.length });
-  return { globalMedian: median(all), globalPeers: all.length, byCategory };
+  const byCategory = new Map<string, { median: number; count: number; ratios: number[] }>();
+  for (const [key, list] of ratios) {
+    const sorted = [...list].sort((a, b) => a - b);
+    byCategory.set(key, { median: median(sorted), count: sorted.length, ratios: sorted });
+  }
+  const globalRatios = [...all].sort((a, b) => a - b);
+  return { globalMedian: median(globalRatios), globalPeers: globalRatios.length, globalRatios, byCategory };
+}
+
+function quantile(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  const i = (sorted.length - 1) * q;
+  const lo = Math.floor(i);
+  const hi = Math.min(lo + 1, sorted.length - 1);
+  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (i - lo);
 }
 
 export function ageDays(listedAt: string | null, asOf: string): number | null {
@@ -132,20 +186,245 @@ export function valueProtocol(p: Protocol, snapshot: Snapshot, peers: PeerStats)
   const maturity = age === null ? 0.82 : 0.68 + 0.32 * Math.min(age, 730) / 730;
   const breadth = 1 + 0.035 * Math.min(Math.max(p.chains.length - 1, 0), 6);
   const implied = Math.max(1, Math.round(p.tvl_usd * multiple * momentum * maturity * breadth));
-  const confidence = Math.round(clamp(
-    18
-    + 26 * Math.min(1, Math.log10(Math.max(p.tvl_usd, 1) / 5_000_000) / 2)
-    + 20 * (age === null ? 0.35 : Math.min(age, 730) / 730)
-    + 14 * Math.min(peerCount, 10) / 10
-    + 10 * Math.min(p.chains.length, 5) / 5
-    + (p.change_7d === null ? 0 : 12 * clamp(0.5 + p.change_7d / 40, 0, 1)),
-    5, 97,
-  ));
+  // Uncertainty band: the peer ratios' interquartile range, shrunk
+  // toward the global IQR by the same weight as the median, expressed
+  // relative to the multiple actually used. This is a peer-spread band,
+  // not a confidence interval; validateModel() measures how often it
+  // covered held-out peers' real market caps.
+  const catRatios = peer?.ratios ?? [];
+  const q25 = weight * (catRatios.length ? quantile(catRatios, 0.25) : quantile(peers.globalRatios, 0.25))
+    + (1 - weight) * quantile(peers.globalRatios, 0.25);
+  const q75 = weight * (catRatios.length ? quantile(catRatios, 0.75) : quantile(peers.globalRatios, 0.75))
+    + (1 - weight) * quantile(peers.globalRatios, 0.75);
+  const lowFactor = clamp(q25 / multiple, 0.12, 0.92);
+  const highFactor = clamp(q75 / multiple, 1.08, 4.5);
   return {
     category, peerMedian, peerCount, multiple, momentum, maturity, breadth,
-    age, implied, confidence,
-    low: Math.round(implied * 0.7),
-    high: Math.round(implied * 1.45),
+    age, implied,
+    low: Math.max(1, Math.round(implied * lowFactor)),
+    high: Math.round(implied * highFactor),
+  };
+}
+
+
+// --- Token-launch odds -------------------------------------------------
+// Base rate: the share of protocols in the same category that record a
+// token in this snapshot, shrunk toward the snapshot-wide share with a
+// prior strength of 8 protocols, so a two-protocol category cannot claim
+// 0% or 100%. Log-odds adjustments, each documented and capped:
+//   size:     +0.35 per 10x of TVL above the $50M floor, clamped
+//             [-0.50, +0.70]; larger protocols have more to govern and
+//             more users to distribute to.
+//   age:      tracked under ~6 months is unproven (-0.35 rising to
+//             +0.25 at two years), two to four years is the mature
+//             pre-token window (+0.25), then the bonus decays to zero
+//             by seven years, because a protocol tracked that long with
+//             no token recorded is signalling tokenless-by-design.
+//             Unknown listing date: -0.15.
+//   breadth:  +0.07 per extra chain, capped at five extra chains.
+//   momentum: 7-day TVL change clamped to +/-20%, scaled by 1.2/100;
+//             unreported momentum: -0.05.
+// Odds are clamped to [0.03, 0.92]: the snapshot cannot justify certainty
+// either way. These are eventual-launch odds, not a launch date.
+export interface CategoryTokenStats {
+  globalShare: number;
+  byCategory: Map<string, { n: number; token: number; baseRate: number }>;
+}
+
+export function categoryTokenStats(snapshot: Snapshot): CategoryTokenStats {
+  const tokenTotal = snapshot.protocols.filter((p) => !recordsNoToken(p)).length;
+  const globalShare = tokenTotal / snapshot.protocols.length;
+  const counts = new Map<string, { n: number; token: number }>();
+  for (const p of snapshot.protocols) {
+    const key = p.category ?? 'Other';
+    const c = counts.get(key) ?? { n: 0, token: 0 };
+    c.n += 1;
+    if (!recordsNoToken(p)) c.token += 1;
+    counts.set(key, c);
+  }
+  const byCategory = new Map<string, { n: number; token: number; baseRate: number }>();
+  for (const [key, c] of counts) {
+    byCategory.set(key, { ...c, baseRate: (c.token + 8 * globalShare) / (c.n + 8) });
+  }
+  return { globalShare, byCategory };
+}
+
+export function tokenOdds(p: Protocol, snapshot: Snapshot, stats: CategoryTokenStats) {
+  const category = p.category ?? 'Other';
+  const cat = stats.byCategory.get(category) ?? { n: 0, token: 0, baseRate: stats.globalShare };
+  const baseRate = cat.baseRate;
+  const age = ageDays(p.listed_at, snapshot.as_of);
+  const sizeAdj = clamp(0.35 * Math.log10(p.tvl_usd / 50_000_000), -0.5, 0.7);
+  const ageAdj = age === null ? -0.15
+    : age <= 730 ? -0.35 + 0.6 * age / 730
+    : age <= 1460 ? 0.25
+    : Math.max(0, 0.25 - 0.25 * (age - 1460) / 1095);
+  const breadthAdj = 0.07 * Math.min(Math.max(p.chains.length - 1, 0), 5);
+  const momentumAdj = p.change_7d === null ? -0.05 : clamp(p.change_7d, -20, 20) * 1.2 / 100;
+  const logit = Math.log(baseRate / (1 - baseRate)) + sizeAdj + ageAdj + breadthAdj + momentumAdj;
+  const odds = clamp(1 / (1 + Math.exp(-logit)), 0.03, 0.92);
+  return { odds, baseRate, categoryN: cat.n, categoryToken: cat.token, sizeAdj, ageAdj, breadthAdj, momentumAdj };
+}
+
+// --- Farm economics ----------------------------------------------------
+// Expected value of farming one protocol with one wallet, under explicit
+// assumptions (shown on the dashboard, not hidden in the verdict):
+//   airdrop pool = 8% of launch value, if a token launches;
+//   eligible wallets scale with the square root of TVL
+//     (1500 x sqrt(TVL / $10M), clamped 800 to 60,000), because farmer
+//     counts grow slower than TVL;
+//   a consistent weekly farmer earns 2x the median eligible wallet,
+//     then sybil and points competition dilutes that by 1.5x;
+//   gross EV = odds x pool / eligible wallets x 2 / 1.5;
+//   costs = gas + capital opportunity cost at 5% a year for the farming
+//     window + a 1.5% of capital expected-loss charge for contract,
+//     depeg and liquidation risk;
+//   time = 2 hours setup + 45 minutes a week; EV/hour = net EV / hours.
+// Verdicts: farm needs EV/hour >= $25 and odds >= 40%; watch needs
+// EV/hour >= $6; everything else is skip. Halving the pool assumption
+// flips most farm verdicts to watch, which the detail view states.
+export const FARM_ASSUMPTIONS = {
+  airdrop_share: 0.08,
+  activity_boost: 2,
+  dilution: 1.5,
+  capital_rate: 0.05,
+  risk_charge_rate: 0.015,
+  farm_ev_per_hour: 25,
+  farm_min_odds: 0.4,
+  watch_ev_per_hour: 6,
+};
+
+// Working capital and gas per category, matching the farm plan text.
+const FARM_COSTS: Record<string, { capital: number; gas: number }> = {
+  'Risk Curators': { capital: 2500, gas: 15 },
+  'Onchain Capital Allocator': { capital: 2500, gas: 20 },
+  'CDP': { capital: 2500, gas: 28 },
+  'Dexs': { capital: 1200, gas: 20 },
+  'RWA': { capital: 2000, gas: 12 },
+  'Lending': { capital: 2000, gas: 20 },
+  'Yield': { capital: 750, gas: 18 },
+  'Restaking': { capital: 2000, gas: 35 },
+  'Collateral Markets': { capital: 2000, gas: 28 },
+  'Prediction Market': { capital: 650, gas: 10 },
+  'Payments': { capital: 350, gas: 12 },
+  'Chain': { capital: 200, gas: 28 },
+  'Basis Trading': { capital: 2000, gas: 20 },
+  'Stablecoin Wrapper': { capital: 1200, gas: 12 },
+  'Insurance': { capital: 650, gas: 12 },
+  'CeDeFi': { capital: 750, gas: 12 },
+  'Governance Incentives': { capital: 650, gas: 12 },
+  'Staking Pool': { capital: 650, gas: 6 },
+  'Yield Aggregator': { capital: 1200, gas: 18 },
+  'CDP Manager': { capital: 2000, gas: 25 },
+};
+
+export function farmEconomics(p: Protocol, launchValueUsd: number, odds: number): FarmEconomics {
+  const cost = FARM_COSTS[p.category ?? ''] ?? { capital: 1000, gas: 15 };
+  const weeks = p.tvl_usd >= 500_000_000 ? 11 : p.tvl_usd >= 100_000_000 ? 9 : 7;
+  const hours = 2 + 0.75 * weeks;
+  const eligibleWallets = Math.round(clamp(1500 * Math.sqrt(p.tvl_usd / 10_000_000), 800, 60_000));
+  const pool = launchValueUsd * FARM_ASSUMPTIONS.airdrop_share;
+  const gross = odds * pool / eligibleWallets
+    * FARM_ASSUMPTIONS.activity_boost / FARM_ASSUMPTIONS.dilution;
+  const opportunity = cost.capital * FARM_ASSUMPTIONS.capital_rate * weeks / 52;
+  const riskCharge = cost.capital * FARM_ASSUMPTIONS.risk_charge_rate;
+  const net = gross - cost.gas - opportunity - riskCharge;
+  const evPerHour = net / hours;
+  const verdict: Verdict = evPerHour >= FARM_ASSUMPTIONS.farm_ev_per_hour && odds >= FARM_ASSUMPTIONS.farm_min_odds
+    ? 'farm'
+    : evPerHour >= FARM_ASSUMPTIONS.watch_ev_per_hour ? 'watch' : 'skip';
+  return {
+    capital_usd: cost.capital,
+    gas_usd: cost.gas,
+    weeks,
+    hours,
+    eligible_wallets: eligibleWallets,
+    airdrop_pool_usd: Math.round(pool),
+    gross_ev_usd: Math.round(gross),
+    opportunity_cost_usd: Math.round(opportunity),
+    risk_charge_usd: Math.round(riskCharge),
+    net_ev_usd: Math.round(net),
+    ev_per_hour_usd: Math.round(evPerHour * 10) / 10,
+    verdict,
+  };
+}
+
+// --- Held-out validation -----------------------------------------------
+// Leave-one-out over every peer the multiples are built from (positive
+// market cap, TVL >= $20M): remove the peer, rebuild the peer stats,
+// predict its market cap with the same launch-value estimator the board
+// uses, and compare with the market cap the snapshot records. Reports
+// band coverage, median absolute log error (a typical multiplicative
+// miss of exp(error)), the share predicted within 2x, and the same
+// figures per category where at least three peers were held out. This
+// validates the launch-value estimator only; token odds have no
+// held-out outcome in a single snapshot and are not claimed validated.
+export interface ValidationSlice {
+  category: string;
+  n: number;
+  covered: number;
+  coverage: number;
+  median_abs_log_error: number;
+}
+
+export interface Validation {
+  n: number;
+  covered: number;
+  coverage: number;
+  median_abs_log_error: number;
+  typical_factor: number;
+  within_2x: number;
+  within_2x_share: number;
+  median_actual_over_predicted: number;
+  by_category: ValidationSlice[];
+}
+
+export function validateModel(snapshot: Snapshot): Validation {
+  const held = snapshot.protocols.filter(
+    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd >= 20_000_000,
+  );
+  const errors: number[] = [];
+  const ratios: number[] = [];
+  let covered = 0;
+  let within2x = 0;
+  const slices = new Map<string, { n: number; covered: number; errors: number[] }>();
+  for (const p of held) {
+    const peers = peerStats(snapshot, p.slug);
+    const v = valueProtocol(p, snapshot, peers);
+    const actual = p.mcap_usd!;
+    const err = Math.abs(Math.log(actual / v.implied));
+    errors.push(err);
+    ratios.push(actual / v.implied);
+    const hit = actual >= v.low && actual <= v.high;
+    if (hit) covered += 1;
+    if (err < Math.log(2)) within2x += 1;
+    const key = p.category ?? 'Other';
+    const slice = slices.get(key) ?? { n: 0, covered: 0, errors: [] };
+    slice.n += 1;
+    if (hit) slice.covered += 1;
+    slice.errors.push(err);
+    slices.set(key, slice);
+  }
+  const medianErr = median(errors);
+  return {
+    n: held.length,
+    covered,
+    coverage: covered / held.length,
+    median_abs_log_error: medianErr,
+    typical_factor: Math.exp(medianErr),
+    within_2x: within2x,
+    within_2x_share: within2x / held.length,
+    median_actual_over_predicted: median(ratios),
+    by_category: [...slices.entries()]
+      .filter(([, s]) => s.n >= 3)
+      .map(([category, s]) => ({
+        category,
+        n: s.n,
+        covered: s.covered,
+        coverage: s.covered / s.n,
+        median_abs_log_error: median(s.errors),
+      }))
+      .sort((a, b) => b.n - a.n || a.category.localeCompare(b.category)),
   };
 }
 
@@ -177,7 +456,7 @@ const CATEGORY_PLANS: Record<string, { action: string; capital: string; risk: st
 
 const DEFAULT_PLAN = { action: 'use its core product weekly with real volume, covering deposits, withdrawals and one advanced feature', capital: '$500 to $1,500 of working capital plus $5 to $25 of gas', risk: 'smart contract and liquidity risk, so start small and scale after a clean withdrawal' };
 
-export function farmSteps(p: Protocol, watchlist: boolean): string[] {
+export function farmSteps(p: Protocol, watchlist: boolean, econ?: FarmEconomics, odds?: number): string[] {
   const plan = CATEGORY_PLANS[p.category ?? ''] ?? DEFAULT_PLAN;
   const chains = p.chains.slice(0, 3).join(', ') || 'its home chain';
   const weeks = p.tvl_usd >= 500_000_000 ? '10 to 12 weeks' : p.tvl_usd >= 100_000_000 ? '8 to 10 weeks' : '6 to 8 weeks';
@@ -194,25 +473,37 @@ export function farmSteps(p: Protocol, watchlist: boolean): string[] {
     `Stay active for ${weeks}: at least one genuine transaction a week, because snapshot-style eligibility usually rewards duration over one large deposit.`,
     `${momentumNote}; re-check ${p.name} TVL and terms before each tranche.`,
     `Manage the main risk: ${plan.risk}. Set a calendar check twice a week and a hard exit rule before you deposit.`,
+    ...(econ && odds !== undefined ? [econ.verdict === 'skip'
+      ? `Verdict: skip for now. At ${Math.round(odds * 100)}% token odds the expected value is about $${econ.ev_per_hour_usd.toFixed(0)} an hour after $${econ.gas_usd} gas, capital cost and risk charge over ${econ.weeks} weeks, so do not deposit for the airdrop alone; revisit if odds or TVL move.`
+      : `Verdict: ${econ.verdict}. At ${Math.round(odds * 100)}% token odds, expected gross $${econ.gross_ev_usd.toLocaleString('en-US')} against $${econ.gas_usd} gas, $${econ.opportunity_cost_usd} capital cost and $${econ.risk_charge_usd} risk charge over ${econ.weeks} weeks is about $${econ.ev_per_hour_usd.toFixed(0)} an hour; halving the assumed 8% airdrop pool would cut that roughly in half.`] : []),
     watchlist
       ? `Track ${p.name} announcements weekly and claim only through its official channels if a token launches; ignore direct-message claim links.`
-      : `${p.name} sits below the $50M watchlist floor, so treat it as an early radar pick: smaller size, same weekly cadence, and claim only through official channels.`,
+      : p.tvl_usd < 50_000_000
+        ? `${p.name} sits below the $50M watchlist floor, so treat it as an early radar pick: smaller size, same weekly cadence, and claim only through official channels.`
+        : `${p.name} is off the house watchlist despite its size, so check why before sizing up, keep the weekly cadence, and claim only through official channels.`,
   ];
 }
 
 export function buildBoard(snapshot: Snapshot): Row[] {
   const peers = peerStats(snapshot);
+  const tokenStats = categoryTokenStats(snapshot);
   const watch = new Set(snapshot.watchlist);
   const valued = snapshot.protocols
     .filter(isCandidate)
-    .map((p) => ({ p, v: valueProtocol(p, snapshot, peers) }))
-    .sort((a, b) => b.v.implied - a.v.implied || b.p.tvl_usd - a.p.tvl_usd || a.p.slug.localeCompare(b.p.slug));
-  return valued.map(({ p, v }, i) => ({
+    .map((p) => {
+      const v = valueProtocol(p, snapshot, peers);
+      const o = tokenOdds(p, snapshot, tokenStats);
+      const econ = farmEconomics(p, v.implied, o.odds);
+      return { p, v, o, econ, implied: Math.max(1, Math.round(v.implied * o.odds)) };
+    })
+    .sort((a, b) => b.implied - a.implied || b.v.implied - a.v.implied
+      || b.p.tvl_usd - a.p.tvl_usd || a.p.slug.localeCompare(b.p.slug));
+  return valued.map(({ p, v, o, econ, implied }, i) => ({
     slug: p.slug,
     name: p.name,
     rank: i + 1,
-    implied_value_usd: v.implied,
-    farm_steps: farmSteps(p, watch.has(p.slug)),
+    implied_value_usd: implied,
+    farm_steps: farmSteps(p, watch.has(p.slug), econ, o.odds),
     category: v.category,
     chains: p.chains,
     tvl_usd: p.tvl_usd,
@@ -225,9 +516,18 @@ export function buildBoard(snapshot: Snapshot): Row[] {
     momentum: v.momentum,
     maturity: v.maturity,
     breadth: v.breadth,
-    confidence: v.confidence,
-    low_usd: v.low,
-    high_usd: v.high,
+    launch_value_usd: v.implied,
+    launch_low_usd: v.low,
+    launch_high_usd: v.high,
+    odds: o.odds,
+    base_rate: o.baseRate,
+    category_n: o.categoryN,
+    category_token: o.categoryToken,
+    low_usd: Math.max(1, Math.round(v.low * o.odds)),
+    high_usd: Math.round(v.high * o.odds),
+    verdict: econ.verdict,
+    ev_per_hour_usd: econ.ev_per_hour_usd,
+    farm: econ,
   }));
 }
 
@@ -247,6 +547,9 @@ export function boardIssue(rows: Row[], snapshot: Snapshot): string | null {
     if (slugs.has(row.slug)) return `duplicate slug ${row.slug}`;
     slugs.add(row.slug);
     if (!Number.isInteger(row.implied_value_usd) || row.implied_value_usd <= 0) return `bad implied value for ${row.slug}`;
+    if (!(row.odds > 0 && row.odds < 1)) return `odds outside (0,1) for ${row.slug}`;
+    if (row.low_usd > row.implied_value_usd || row.high_usd < row.implied_value_usd) return `band does not bracket implied value for ${row.slug}`;
+    if (row.launch_low_usd > row.launch_value_usd || row.launch_high_usd < row.launch_value_usd) return `launch band does not bracket launch value for ${row.slug}`;
     if (i > 0 && row.implied_value_usd > rows[i - 1]!.implied_value_usd) return `implied value rises at ${row.slug}`;
     if (row.farm_steps.length < 3 || row.farm_steps.length > 12) return `farm steps count for ${row.slug}`;
     for (const step of row.farm_steps) {
