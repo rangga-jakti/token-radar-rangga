@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { boardIssue, buildBoard, isCandidate, parseSnapshot, peerStats } from '../lib/model.ts';
+import { boardIssue, buildBoard, categoryTokenStats, farmEconomics, isCandidate, parseSnapshot, peerStats, tokenOdds, validateModel } from '../lib/model.ts';
 
 const snapshot = parseSnapshot(readFileSync(
   new URL('../../token-radar-kit-work/token-radar-01-kit/input/snapshot.json', import.meta.url),
@@ -48,4 +48,108 @@ test('every farm plan is concrete and names cost, cadence and risk', () => {
 
 test('board is deterministic across runs', () => {
   assert.deepEqual(buildBoard(snapshot), buildBoard(snapshot));
+});
+
+test('token odds are bounded and implied value is launch value times odds', () => {
+  const rows = buildBoard(snapshot);
+  for (const row of rows) {
+    assert.ok(row.odds >= 0.03 && row.odds <= 0.92, `${row.slug} odds ${row.odds}`);
+    assert.ok(row.base_rate > 0 && row.base_rate < 1, row.slug);
+    const expected = Math.round(row.launch_value_usd * row.odds);
+    assert.ok(Math.abs(row.implied_value_usd - expected) <= 1, row.slug);
+    assert.ok(row.low_usd <= row.implied_value_usd && row.implied_value_usd <= row.high_usd, row.slug);
+    assert.ok(row.launch_low_usd < row.launch_value_usd && row.launch_value_usd < row.launch_high_usd, row.slug);
+  }
+  const odds = rows.map((r) => r.odds);
+  assert.ok(Math.max(...odds) - Math.min(...odds) > 0.4, 'odds should separate protocols');
+});
+
+test('category base rates come from the snapshot and are shrunk, never 0 or 1', () => {
+  const stats = categoryTokenStats(snapshot);
+  assert.ok(stats.globalShare > 0.4 && stats.globalShare < 0.7);
+  for (const [category, c] of stats.byCategory) {
+    assert.ok(c.baseRate > 0 && c.baseRate < 1, category);
+    if (c.n >= 20) {
+      const raw = c.token / c.n;
+      assert.ok(Math.abs(c.baseRate - raw) < Math.abs(stats.globalShare - raw) + 0.05, category);
+    }
+  }
+  // A category where few protocols record a token must score lower odds
+  // than one where most do, all else equal.
+  const base = snapshot.protocols.find((p) => p.slug === snapshot.watchlist[0])!;
+  const lowCat = [...stats.byCategory.entries()].filter(([, c]) => c.n >= 20)
+    .sort((a, b) => a[1].baseRate - b[1].baseRate)[0]![0];
+  const highCat = [...stats.byCategory.entries()].filter(([, c]) => c.n >= 20)
+    .sort((a, b) => b[1].baseRate - a[1].baseRate)[0]![0];
+  const low = tokenOdds({ ...base, category: lowCat }, snapshot, stats);
+  const high = tokenOdds({ ...base, category: highCat }, snapshot, stats);
+  assert.ok(low.odds < high.odds, `${lowCat} ${low.odds} vs ${highCat} ${high.odds}`);
+});
+
+test('held-out validation is computed from peers and deterministic', () => {
+  const v = validateModel(snapshot);
+  const peers = snapshot.protocols.filter(
+    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd >= 20_000_000,
+  );
+  assert.equal(v.n, peers.length);
+  assert.ok(v.n >= 50, `only ${v.n} held-out peers`);
+  assert.ok(v.covered >= 0 && v.covered <= v.n);
+  assert.equal(v.coverage, v.covered / v.n);
+  // An interquartile band should cover roughly half; a band that always
+  // or never covers would mean the band is not the peer IQR it claims.
+  assert.ok(v.coverage > 0.25 && v.coverage < 0.75, `coverage ${v.coverage}`);
+  assert.ok(v.median_abs_log_error > 0.3 && v.median_abs_log_error < 2.5);
+  assert.ok(Math.abs(v.typical_factor - Math.exp(v.median_abs_log_error)) < 1e-9);
+  assert.ok(v.within_2x <= v.n);
+  for (const slice of v.by_category) {
+    assert.ok(slice.n >= 3, slice.category);
+    assert.equal(slice.coverage, slice.covered / slice.n);
+  }
+  assert.deepEqual(validateModel(snapshot), v);
+});
+
+test('zero and negative market caps never enter the peer set', () => {
+  const peers = peerStats(snapshot);
+  const expectedGlobal = snapshot.protocols.filter(
+    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd >= 50_000_000,
+  ).length;
+  assert.equal(peers.globalPeers, expectedGlobal);
+  for (const ratios of peers.byCategory.values()) {
+    for (const ratio of ratios.ratios) assert.ok(ratio >= 0.005 && ratio <= 3);
+  }
+});
+
+test('farm verdicts follow the stated EV thresholds and stay a minority', () => {
+  const rows = buildBoard(snapshot);
+  const counts = { farm: 0, watch: 0, skip: 0 };
+  for (const row of rows) {
+    counts[row.verdict] += 1;
+    const f = row.farm;
+    assert.equal(f.verdict, row.verdict);
+    assert.equal(row.ev_per_hour_usd, f.ev_per_hour_usd);
+    const net = f.gross_ev_usd - f.gas_usd - f.opportunity_cost_usd - f.risk_charge_usd;
+    assert.ok(Math.abs(net - f.net_ev_usd) <= 2, `${row.slug} net arithmetic`);
+    assert.ok(Math.abs(f.net_ev_usd / f.hours - f.ev_per_hour_usd) <= 0.2, row.slug);
+    if (row.verdict === 'farm') {
+      assert.ok(f.ev_per_hour_usd >= 25 && row.odds >= 0.4, row.slug);
+    } else if (row.verdict === 'watch') {
+      assert.ok(f.ev_per_hour_usd >= 6, row.slug);
+      assert.ok(f.ev_per_hour_usd < 25 || row.odds < 0.4, row.slug);
+    } else {
+      assert.ok(f.ev_per_hour_usd < 6, row.slug);
+    }
+  }
+  assert.ok(counts.farm > 0, 'some protocols should be farm-worthy');
+  assert.ok(counts.farm < rows.length / 4, `farm verdicts ${counts.farm} of ${rows.length}`);
+  assert.ok(counts.skip > counts.farm + counts.watch, 'most protocols should be skip');
+});
+
+test('farm economics respond to odds and launch value in the right direction', () => {
+  const p = snapshot.protocols.find((x) => x.slug === snapshot.watchlist[0])!;
+  const low = farmEconomics(p, 10_000_000, 0.1);
+  const high = farmEconomics(p, 10_000_000, 0.8);
+  const bigger = farmEconomics(p, 100_000_000, 0.8);
+  assert.ok(high.gross_ev_usd > low.gross_ev_usd);
+  assert.ok(bigger.gross_ev_usd > high.gross_ev_usd);
+  assert.ok(high.ev_per_hour_usd > low.ev_per_hour_usd);
 });
