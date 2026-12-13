@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { accounting, bootstrapRankRanges, boardIssue, buildBoard, categoryTokenStats, compareOddsModels, entityGate, farmEconomics, isCandidate, parseSnapshot, peerStats, tokenOdds, validateModel, validateOdds, walkForwardValue } from '../lib/model.ts';
+import { accounting, bootstrapRankRanges, boardIssue, buildBoard, categoryTokenStats, compareOddsModels, entityGate, farmEconomics, isCandidate, parseSnapshot, peerStats, tokenOdds, validateModel, validateOdds, validateOddsStrict, farmSensitivity, walkForwardValue } from '../lib/model.ts';
 
 const snapshot = parseSnapshot(readFileSync(
   new URL('../../token-radar-kit-work/token-radar-01-kit/input/snapshot.json', import.meta.url),
@@ -248,4 +248,24 @@ test('no ranked row has a token-bearing sibling (family feature cannot promote i
     assert.ok(siblings.every((p) => p.gecko_id === null && p.symbol === null),
       `${row.slug} has a token-bearing sibling but is ranked`);
   }
+});
+
+test('strict odds validation is grouped, temporal and calibrated', () => {
+  const strict = validateOddsStrict(snapshot);
+  assert.equal(strict.grouped_n, snapshot.protocols.length);
+  assert.ok(strict.grouped_groups > 500, `groups ${strict.grouped_groups}`);
+  assert.ok(strict.grouped_auc > 0.7 && strict.grouped_auc < 0.9,
+    `grouped auc ${strict.grouped_auc}`);
+  assert.ok(strict.grouped_ece >= 0 && strict.grouped_ece < 0.15);
+  assert.ok(strict.calibration_slope > 0.5 && strict.calibration_slope < 1.5);
+  assert.ok(strict.temporal_train_n > 100 && strict.temporal_test_n > 300);
+  assert.ok(strict.temporal_auc > 0.4 && strict.temporal_auc < 0.8);
+  assert.deepEqual(validateOddsStrict(snapshot), strict);
+});
+
+test('farm sensitivity counts move monotonically with pool share', () => {
+  const sens = farmSensitivity(buildBoard(snapshot));
+  assert.deepEqual(sens.map((x) => x.pool_share), [0.04, 0.08, 0.12]);
+  assert.ok(sens[0]!.farm <= sens[1]!.farm && sens[1]!.farm <= sens[2]!.farm);
+  assert.ok(sens[1]!.farm >= 1, 'base pool keeps a farm tier');
 });
