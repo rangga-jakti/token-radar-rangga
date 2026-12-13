@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { accounting, bootstrapRankRanges, boardIssue, buildBoard, categoryTokenStats, compareOddsModels, entityGate, farmEconomics, isCandidate, parseSnapshot, peerStats, tokenOdds, validateModel, validateOdds, validateOddsStrict, farmSensitivity, walkForwardValue } from '../lib/model.ts';
+import { accounting, applyPlatt, bootstrapRankRanges, boardIssue, buildBoard, categoryTokenStats, compareOddsModels, DRIVER_LABELS, entityGate, farmEconomics, fitPlatt, isCandidate, oddsFeatures, oddsPool, parseSnapshot, peerStats, tokenOdds, topCategories, validateModel, validateOdds, validateOddsStrict, farmSensitivity, walkForwardValue } from '../lib/model.ts';
 
 const snapshot = parseSnapshot(readFileSync(
   new URL('../../token-radar-kit-work/token-radar-01-kit/input/snapshot.json', import.meta.url),
@@ -216,7 +216,7 @@ test('entity gate excludes parent-token-live protocols from tiers', () => {
 
 test('paired AUC comparison beats v5.1 with interval above zero', () => {
   const c = compareOddsModels(snapshot);
-  assert.equal(c.lambda, 80);
+  assert.equal(c.lambda, 50);
   assert.equal(c.repeats, 10);
   assert.ok(c.auc_v6_mean > c.auc_v51_mean, `${c.auc_v6_mean} vs ${c.auc_v51_mean}`);
   assert.ok(c.auc_diff_ci95[0] > 0, `diff CI ${c.auc_diff_ci95}`);
@@ -256,11 +256,45 @@ test('strict odds validation is grouped, temporal and calibrated', () => {
   assert.ok(strict.grouped_groups > 500, `groups ${strict.grouped_groups}`);
   assert.ok(strict.grouped_auc > 0.7 && strict.grouped_auc < 0.9,
     `grouped auc ${strict.grouped_auc}`);
-  assert.ok(strict.grouped_ece >= 0 && strict.grouped_ece < 0.15);
-  assert.ok(strict.calibration_slope > 0.5 && strict.calibration_slope < 1.5);
+  assert.ok(strict.grouped_ece >= 0 && strict.grouped_ece < 0.08,
+    `grouped ece ${strict.grouped_ece}`);
+  // v9 nested Platt calibration: grouped slope near 1 (v8 was 1.22),
+  // grouped Brier below the v8 figure of 0.191 on identical folds.
+  assert.ok(strict.calibration_slope > 0.8 && strict.calibration_slope < 1.15,
+    `calibration slope ${strict.calibration_slope}`);
+  assert.ok(strict.grouped_brier < 0.19, `grouped brier ${strict.grouped_brier}`);
   assert.ok(strict.temporal_train_n > 100 && strict.temporal_test_n > 300);
-  assert.ok(strict.temporal_auc > 0.4 && strict.temporal_auc < 0.8);
+  assert.ok(strict.temporal_auc > 0.6 && strict.temporal_auc < 0.8,
+    `temporal auc ${strict.temporal_auc}`);
+  assert.ok(strict.temporal_brier < 0.34, `temporal brier ${strict.temporal_brier}`);
   assert.deepEqual(validateOddsStrict(snapshot), strict);
+});
+
+test('driver labels align with the v9 feature vector', () => {
+  const pool = oddsPool(snapshot.protocols);
+  const x = oddsFeatures(snapshot.protocols[0]!, snapshot, pool);
+  // Intercept plus one label per feature: base, peer context, age
+  // window flags, then the top-15 category flags. A misaligned label
+  // would name the wrong why-driver on the board.
+  assert.equal(x.length - 1, DRIVER_LABELS.length + topCategories(pool).length);
+  assert.ok(!DRIVER_LABELS.some((l) => /cohort|slug|acronym/.test(l)),
+    'v9 dropped cohort-era and name-noise features');
+  assert.ok(DRIVER_LABELS.includes('mature 2-to-4-year window'));
+});
+
+test('Platt calibration is monotone and bounded', () => {
+  const scored = Array.from({ length: 200 }, (_, i) => {
+    const p = 0.05 + 0.9 * i / 199;
+    return { p, y: i % 10 < Math.round(p * 10) ? 1 : 0 };
+  });
+  const cal = fitPlatt(scored);
+  let prev = 0;
+  for (const p of [0.03, 0.1, 0.3, 0.5, 0.7, 0.9, 0.92]) {
+    const q = applyPlatt(cal, p);
+    assert.ok(q >= 0.03 && q <= 0.92, `calibrated ${q}`);
+    assert.ok(q >= prev, 'calibration must not reverse ranking');
+    prev = q;
+  }
 });
 
 test('farm sensitivity counts move monotonically with pool share', () => {
