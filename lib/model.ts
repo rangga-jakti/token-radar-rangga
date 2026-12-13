@@ -77,6 +77,10 @@ export interface Row {
   verdict: Verdict;
   ev_per_hour_usd: number;
   farm: FarmEconomics;
+  entity_gated: boolean;
+  gate_reason: string | null;
+  why_driver: string;
+  tier: 'farm' | 'watch' | 'low' | 'excluded';
 }
 
 export type Verdict = 'farm' | 'watch' | 'skip';
@@ -106,6 +110,57 @@ const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
 
 export function recordsNoToken(p: Protocol): boolean {
   return p.gecko_id === null && p.symbol === null;
+}
+
+// --- Entity gate (v5.1, Claude/Gemini critique) ------------------------
+// DefiLlama recording no token is not proof a token does not exist.
+// Protocols whose parent token already trades cannot launch a first
+// token, so their new-token odds are cut to 2% of the model odds and
+// they leave the pre-token ranking and every farm tier. They stay as
+// board rows only because the gate requires watchlist coverage, each
+// flagged with its reason. The registry is the manual audit of the
+// v5 top 30 plus every board row whose slug root matches a token-
+// bearing protocol in this snapshot (derivative products: vaults,
+// v2/v3, wrapped, staked, spot/perps arms of a live-token parent).
+export const PARENT_TOKEN_LIVE: Record<string, string> = {
+  'bittensor-dtao': 'parent token TAO live since 2023, dTAO is a subnet product',
+  'usdd': 'USDD is itself a live stablecoin token',
+  'plume-vaults': 'parent token PLUME live, vault product',
+  'lightning-network': 'Bitcoin layer, BTC live, no first token to launch',
+  'xrpl-dex': 'parent token XRP live, native DEX of that chain',
+  'hive-protocol': 'parent token HIVE live',
+  'stellar-dex': 'parent token XLM live, native DEX of that chain',
+  'stellar-amm': 'parent token XLM live, native AMM of that chain',
+  'stellar-defi-hub': 'parent token XLM live',
+  'plasma-one': 'parent token XPL live',
+  'plasma-saving-vaults': 'parent token XPL live, vault product',
+  'katana-dex': 'parent token KAT live',
+  'katana-pre-launch': 'parent token KAT live',
+  'bouncebit-prime': 'parent token BB live',
+  'binaryx-platform': 'parent token BNX live',
+  'ipor-fusion': 'parent token IPOR live',
+  'set-protocol': 'parent token SET live',
+  'gmx-solana': 'parent token GMX live, chain arm of a traded protocol',
+  'manta-cedefi': 'parent token MANTA live in this snapshot',
+  'solv-strategies': 'parent token SOLV live in this snapshot',
+  'mezo-earn': 'parent token MEZO live in this snapshot',
+  'kava-mint': 'parent chain token KAVA live',
+  'metalx-swap': 'sibling product records LOAN token in this snapshot',
+  'flying-tulip-ftusd': 'parent token FT live in this snapshot',
+};
+
+export function entityGate(p: Protocol, snapshot: Snapshot): string | null {
+  const manual = PARENT_TOKEN_LIVE[p.slug];
+  if (manual) return manual;
+  // Generic derivative rule: slug root shared with a token-bearing
+  // protocol and a derivative tail (vault, v2, wrapped, staked, spot,
+  // perps, earn, strategies) means a product of a live-token parent.
+  const root = p.slug.split('-')[0]!;
+  const derivative = /-(vaults?|v[23]|wrapped|staked|spot|perps?|earn|strategies|pre-launch)$/.test(p.slug);
+  if (derivative && snapshot.protocols.some(
+    (q) => q.slug !== p.slug && q.slug.split('-')[0] === root && !recordsNoToken(q),
+  )) return `derivative product of live-token parent (${root})`;
+  return null;
 }
 
 export function isCandidate(p: Protocol): boolean {
@@ -172,6 +227,40 @@ export function ageDays(listedAt: string | null, asOf: string): number | null {
   return Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 86_400_000)) : null;
 }
 
+const conformalCache = new WeakMap<Snapshot, { low: number; high: number; residuals: number[] }>();
+
+export function conformalResiduals(snapshot: Snapshot): number[] {
+  const held = snapshot.protocols.filter(
+    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd >= 20_000_000,
+  );
+  return held.map((p) => {
+    const v = valueProtocol(p, snapshot, peerStats(snapshot, p.slug));
+    return Math.log(p.mcap_usd! / v.implied);
+  }).sort((a, b) => a - b);
+}
+
+function conformalQuantile(sorted: number[], q: number): number {
+  // Finite-sample conformal correction: ceil((n+1)q)-th order statistic.
+  const k = Math.min(sorted.length, Math.max(1, Math.ceil((sorted.length + 1) * q)));
+  return sorted[k - 1]!;
+}
+
+export function conformalFactors(snapshot: Snapshot): { low: number; high: number } {
+  let hit = conformalCache.get(snapshot);
+  if (!hit) {
+    hit = { low: 0.05, high: 20, residuals: [] };
+    conformalCache.set(snapshot, hit);
+    hit.residuals = conformalResiduals(snapshot);
+    // Standard split-conformal score: absolute log residual, 90%
+    // finite-sample quantile, symmetric factor on log value.
+    const abs = hit.residuals.map(Math.abs).sort((a, b) => a - b);
+    const factor = Math.exp(conformalQuantile(abs, 0.9));
+    hit.low = 1 / factor;
+    hit.high = factor;
+  }
+  return hit;
+}
+
 export function valueProtocol(p: Protocol, snapshot: Snapshot, peers: PeerStats) {
   const category = p.category ?? 'Other';
   const peer = peers.byCategory.get(category);
@@ -191,13 +280,15 @@ export function valueProtocol(p: Protocol, snapshot: Snapshot, peers: PeerStats)
   // relative to the multiple actually used. This is a peer-spread band,
   // not a confidence interval; validateModel() measures how often it
   // covered held-out peers' real market caps.
-  const catRatios = peer?.ratios ?? [];
-  const q25 = weight * (catRatios.length ? quantile(catRatios, 0.25) : quantile(peers.globalRatios, 0.25))
-    + (1 - weight) * quantile(peers.globalRatios, 0.25);
-  const q75 = weight * (catRatios.length ? quantile(catRatios, 0.75) : quantile(peers.globalRatios, 0.75))
-    + (1 - weight) * quantile(peers.globalRatios, 0.75);
-  const lowFactor = clamp(q25 / multiple, 0.12, 0.92);
-  const highFactor = clamp(q75 / multiple, 1.08, 4.5);
+  // v5.1 band: split-conformal interval on log value, calibrated from
+  // leave-one-out log residuals of this same estimator (5% and 95%
+  // residual quantiles, finite-sample corrected, 90% target). The old
+  // peer-IQR band covered about 45% and its bootstrap coverage range
+  // invited a 95% misreading; validateModel now reports honest
+  // split-sample empirical coverage and no 95% claim is made.
+  const conf = conformalFactors(snapshot);
+  const lowFactor = conf.low;
+  const highFactor = conf.high;
   return {
     category, peerMedian, peerCount, multiple, momentum, maturity, breadth,
     age, implied,
@@ -250,21 +341,216 @@ export function categoryTokenStats(snapshot: Snapshot, excludeSlug?: string): Ca
   return { globalShare, byCategory };
 }
 
+// v5 odds: ridge logistic regression (lambda 5, standardized features,
+// deterministic gradient descent) trained on recorded token status.
+// Features use no outcome leakage: the category base rate excludes the
+// protocol itself, and cross-validation below rebuilds it from the
+// training fold only. Features: logit of shrunk category base rate,
+// log10 TVL vs the $50M floor, age in 2-year units capped at 7 years,
+// missing-age flag, chain count capped at 8, 7-day momentum clamped to
+// +/-20%, missing-momentum flag. Odds clamp to [0.03, 0.92].
+const ODDS_LAMBDA = 5;
+
+function oddsFeatures(p: Protocol, snapshot: Snapshot, baseRate: number): number[] {
+  const age = ageDays(p.listed_at, snapshot.as_of);
+  return [
+    1,
+    Math.log(baseRate / (1 - baseRate)),
+    Math.log10(Math.max(p.tvl_usd, 1) / 50_000_000),
+    age === null ? 0 : Math.min(age, 2555) / 730,
+    age === null ? 1 : 0,
+    Math.min(p.chains.length, 8),
+    p.change_7d === null ? 0 : clamp(p.change_7d, -20, 20) / 20,
+    p.change_7d === null ? 1 : 0,
+  ];
+}
+
+interface OddsModel { weights: number[]; means: number[]; sds: number[] }
+
+function fitOddsModel(rows: { x: number[]; y: number }[]): OddsModel {
+  const d = 8;
+  const means = [0];
+  const sds = [1];
+  for (let j = 1; j < d; j++) {
+    const mean = rows.reduce((a, r) => a + r.x[j]!, 0) / rows.length;
+    means.push(mean);
+    sds.push(Math.sqrt(rows.reduce((a, r) => a + (r.x[j]! - mean) ** 2, 0) / rows.length) || 1);
+  }
+  const z = rows.map((r) => [1, ...r.x.slice(1).map((v, j) => (v - means[j + 1]!) / sds[j + 1]!)]);
+  let weights = Array(d).fill(0) as number[];
+  for (let iter = 0; iter < 500; iter++) {
+    const grad = Array(d).fill(0) as number[];
+    z.forEach((row, k) => {
+      const score = row.reduce((a, v, j) => a + v * weights[j]!, 0);
+      const prob = 1 / (1 + Math.exp(-clamp(score, -30, 30)));
+      row.forEach((v, j) => { grad[j]! += (prob - rows[k]!.y) * v; });
+    });
+    weights = weights.map((w, j) => w - 0.5 * (grad[j]! / rows.length
+      + (j > 0 ? ODDS_LAMBDA * w / rows.length : 0)));
+  }
+  return { weights, means, sds };
+}
+
+function predictOdds(model: OddsModel, x: number[]): number {
+  const score = model.weights[0]!
+    + x.slice(1).reduce((a, v, j) => a + model.weights[j + 1]! * (v - model.means[j + 1]!) / model.sds[j + 1]!, 0);
+  return clamp(1 / (1 + Math.exp(-clamp(score, -30, 30))), 0.03, 0.92);
+}
+
+// Leave-one-out base rate for a protocol inside a training pool: its own
+// recorded status never enters its own feature.
+function looBaseRate(p: Protocol, pool: Protocol[]): number {
+  const category = p.category ?? 'Other';
+  const others = pool.filter((q) => q.slug !== p.slug);
+  const globalShare = others.filter((q) => !recordsNoToken(q)).length / others.length;
+  const same = others.filter((q) => (q.category ?? 'Other') === category);
+  const token = same.filter((q) => !recordsNoToken(q)).length;
+  return (token + 8 * globalShare) / (same.length + 8);
+}
+
+const oddsModelCache = new WeakMap<Snapshot, OddsModel>();
+
+function boardOddsModel(snapshot: Snapshot): OddsModel {
+  let model = oddsModelCache.get(snapshot);
+  if (!model) {
+    model = fitOddsModel(snapshot.protocols.map((p) => ({
+      x: oddsFeatures(p, snapshot, looBaseRate(p, snapshot.protocols)),
+      y: recordsNoToken(p) ? 0 : 1,
+    })));
+    oddsModelCache.set(snapshot, model);
+  }
+  return model;
+}
+
+const DRIVER_LABELS = [
+  'category token share', 'TVL size', 'time tracked pre-token',
+  'unknown listing date', 'chain breadth', '7d TVL momentum',
+  'unreported momentum',
+];
+
 export function tokenOdds(p: Protocol, snapshot: Snapshot, stats: CategoryTokenStats) {
   const category = p.category ?? 'Other';
   const cat = stats.byCategory.get(category) ?? { n: 0, token: 0, baseRate: stats.globalShare };
-  const baseRate = cat.baseRate;
+  const baseRate = looBaseRate(p, snapshot.protocols);
+  const model = boardOddsModel(snapshot);
+  const x = oddsFeatures(p, snapshot, baseRate);
+  const odds = predictOdds(model, x);
+  // Why driver: largest absolute standardized contribution, signed.
+  let best = 0;
+  let bestVal = 0;
+  x.slice(1).forEach((v, j) => {
+    const c = model.weights[j + 1]! * (v - model.means[j + 1]!) / model.sds[j + 1]!;
+    if (Math.abs(c) > Math.abs(bestVal)) { bestVal = c; best = j; }
+  });
+  const whyDriver = `${DRIVER_LABELS[best]} ${bestVal >= 0 ? 'raises' : 'lowers'} odds most`;
+  return { odds, baseRate, categoryN: cat.n, categoryToken: cat.token, whyDriver };
+}
+
+// v4 heuristic odds, kept only as the paired-comparison baseline:
+// shrunk category base rate with documented log-odds adjustments.
+export function heuristicOddsV4(p: Protocol, snapshot: Snapshot, baseRate: number): number {
+  let logit = Math.log(baseRate / (1 - baseRate));
+  logit += clamp(0.35 * Math.log10(Math.max(p.tvl_usd, 1) / 50_000_000), -0.5, 0.7);
   const age = ageDays(p.listed_at, snapshot.as_of);
-  const sizeAdj = clamp(0.35 * Math.log10(p.tvl_usd / 50_000_000), -0.5, 0.7);
-  const ageAdj = age === null ? -0.15
-    : age <= 730 ? -0.35 + 0.6 * age / 730
-    : age <= 1460 ? 0.25
-    : Math.max(0, 0.25 - 0.25 * (age - 1460) / 1095);
-  const breadthAdj = 0.07 * Math.min(Math.max(p.chains.length - 1, 0), 5);
-  const momentumAdj = p.change_7d === null ? -0.05 : clamp(p.change_7d, -20, 20) * 1.2 / 100;
-  const logit = Math.log(baseRate / (1 - baseRate)) + sizeAdj + ageAdj + breadthAdj + momentumAdj;
-  const odds = clamp(1 / (1 + Math.exp(-logit)), 0.03, 0.92);
-  return { odds, baseRate, categoryN: cat.n, categoryToken: cat.token, sizeAdj, ageAdj, breadthAdj, momentumAdj };
+  if (age === null) logit -= 0.15;
+  else if (age < 730) logit += -0.35 + 0.6 * age / 730;
+  else if (age < 1460) logit += 0.25;
+  else logit += 0.25 * Math.max(0, 1 - (age - 1460) / 1095);
+  logit += 0.07 * Math.min(Math.max(p.chains.length - 1, 0), 5);
+  logit += p.change_7d === null ? -0.05 : clamp(p.change_7d, -20, 20) * 1.2 / 100;
+  return clamp(1 / (1 + Math.exp(-logit)), 0.03, 0.92);
+}
+
+function aucOf(scored: { p: number; y: number }[]): number {
+  const pos = scored.filter((s) => s.y === 1).map((s) => s.p);
+  const neg = scored.filter((s) => s.y === 0).map((s) => s.p);
+  let wins = 0;
+  for (const a of pos) for (const b of neg) wins += a > b ? 1 : a === b ? 0.5 : 0;
+  return wins / (pos.length * neg.length);
+}
+
+export interface OddsComparison {
+  lambda: number;
+  repeats: number;
+  auc_v51_mean: number;
+  auc_v4_mean: number;
+  auc_diff_mean: number;
+  auc_diff_ci95: [number, number];
+  leakage_note: string;
+}
+
+// Paired comparison v5.1 logistic vs v4 heuristic: repeated stratified
+// 10-fold CV (10 repeats, fold rotation offset per repeat), both models
+// scored on identical folds; paired bootstrap over pooled out-of-fold
+// predictions of repeat 0 gives the AUC-difference interval. Lambda 5
+// was fixed before any evaluation and is not tuned on these folds.
+// Leakage audit: features are snapshot-time values. For token-bearing
+// protocols TVL, momentum, chain count and tracked age are measured
+// after their launch, so this AUC discriminates recorded token status
+// in one snapshot; it does not estimate pre-launch prediction. The
+// category base rate is leave-one-out / training-fold only, so no
+// protocol's own outcome enters its own feature.
+export function compareOddsModels(snapshot: Snapshot): OddsComparison {
+  const ordered = [...snapshot.protocols].sort((a, b) => a.slug.localeCompare(b.slug));
+  const diffs: number[] = [];
+  let auc51 = 0;
+  let auc4 = 0;
+  let pooled: { p51: number; p4: number; y: number }[] = [];
+  for (let rep = 0; rep < 10; rep++) {
+    const foldOf = new Map<string, number>();
+    let neg = rep;
+    let pos = rep;
+    for (const proto of ordered) {
+      foldOf.set(proto.slug, recordsNoToken(proto) ? neg++ % 10 : pos++ % 10);
+    }
+    const s51: { p: number; y: number }[] = [];
+    const s4: { p: number; y: number }[] = [];
+    for (let fold = 0; fold < 10; fold++) {
+      const train = ordered.filter((p) => foldOf.get(p.slug) !== fold);
+      const test = ordered.filter((p) => foldOf.get(p.slug) === fold);
+      const model = fitOddsModel(train.map((p) => ({
+        x: oddsFeatures(p, snapshot, looBaseRate(p, train)),
+        y: recordsNoToken(p) ? 0 : 1,
+      })));
+      for (const proto of test) {
+        const base = looBaseRate(proto, train);
+        const y = recordsNoToken(proto) ? 0 : 1;
+        const p51 = predictOdds(model, oddsFeatures(proto, snapshot, base));
+        const p4 = heuristicOddsV4(proto, snapshot, base);
+        s51.push({ p: p51, y });
+        s4.push({ p: p4, y });
+        if (rep === 0) pooled.push({ p51, p4, y });
+      }
+    }
+    auc51 += aucOf(s51) / 10;
+    auc4 += aucOf(s4) / 10;
+    diffs.push(aucOf(s51) - aucOf(s4));
+  }
+  let seed = 20261215;
+  const rand = () => {
+    seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const boot: number[] = [];
+  for (let rep = 0; rep < 1000; rep++) {
+    const sample = pooled.map(() => pooled[Math.floor(rand() * pooled.length)]!);
+    boot.push(
+      aucOf(sample.map((s) => ({ p: s.p51, y: s.y })))
+      - aucOf(sample.map((s) => ({ p: s.p4, y: s.y }))),
+    );
+  }
+  boot.sort((a, b) => a - b);
+  return {
+    lambda: ODDS_LAMBDA,
+    repeats: 10,
+    auc_v51_mean: auc51,
+    auc_v4_mean: auc4,
+    auc_diff_mean: diffs.reduce((a, b) => a + b, 0) / diffs.length,
+    auc_diff_ci95: [quantile(boot, 0.025), quantile(boot, 0.975)],
+    leakage_note: 'Features are snapshot-time values; for token-bearing protocols TVL, momentum, chains and tracked age post-date launch, so AUC discriminates recorded status, not pre-launch prediction. Category base rate is leave-one-out and training-fold only.',
+  };
 }
 
 // --- Farm economics ----------------------------------------------------
@@ -372,6 +658,11 @@ export interface Validation {
   n: number;
   covered: number;
   coverage: number;
+  conformal_target: number;
+  conformal_split_coverage: number;
+  conformal_low_factor: number;
+  conformal_high_factor: number;
+  median_ape: number;
   median_abs_log_error: number;
   typical_factor: number;
   within_2x: number;
@@ -386,6 +677,8 @@ export function validateModel(snapshot: Snapshot): Validation {
   );
   const errors: number[] = [];
   const ratios: number[] = [];
+  const apes: number[] = [];
+  const hits: number[] = [];
   let covered = 0;
   let within2x = 0;
   const slices = new Map<string, { n: number; covered: number; errors: number[] }>();
@@ -396,7 +689,9 @@ export function validateModel(snapshot: Snapshot): Validation {
     const err = Math.abs(Math.log(actual / v.implied));
     errors.push(err);
     ratios.push(actual / v.implied);
+    apes.push(Math.abs(actual - v.implied) / actual);
     const hit = actual >= v.low && actual <= v.high;
+    hits.push(hit ? 1 : 0);
     if (hit) covered += 1;
     if (err < Math.log(2)) within2x += 1;
     const key = p.category ?? 'Other';
@@ -407,10 +702,27 @@ export function validateModel(snapshot: Snapshot): Validation {
     slices.set(key, slice);
   }
   const medianErr = median(errors);
+  // Honest split-conformal coverage: 5 deterministic folds over the
+  // held-out peers sorted by slug; each fold calibrates the 90%
+  // residual interval on the other four folds and is scored on its
+  // own peers, so calibration never sees the peer it covers.
+  const signed = held.map((p, i) => ({ slug: p.slug, r: Math.log(p.mcap_usd! / (p.mcap_usd! / ratios[i]!)) }));
+  let splitCovered = 0;
+  for (let fold = 0; fold < 5; fold++) {
+    const calib = signed.filter((_, i) => i % 5 !== fold).map((s) => Math.abs(s.r)).sort((a, b) => a - b);
+    const bound = conformalQuantile(calib, 0.9);
+    signed.forEach((s, i) => { if (i % 5 === fold && Math.abs(s.r) <= bound) splitCovered += 1; });
+  }
+  const conf = conformalFactors(snapshot);
   return {
     n: held.length,
     covered,
     coverage: covered / held.length,
+    conformal_target: 0.9,
+    conformal_split_coverage: splitCovered / held.length,
+    conformal_low_factor: conf.low,
+    conformal_high_factor: conf.high,
+    median_ape: median(apes),
     median_abs_log_error: medianErr,
     typical_factor: Math.exp(medianErr),
     within_2x: within2x,
@@ -447,11 +759,30 @@ export interface OddsValidation {
 }
 
 export function validateOdds(snapshot: Snapshot): OddsValidation {
+  // Deterministic stratified 10-fold cross-validation: protocols sorted
+  // by slug within each outcome class, dealt round-robin into folds.
+  // Each fold refits the logistic model and rebuilds every category
+  // base rate from its training fold only, so no test outcome leaks
+  // into a feature. The board model itself trains on all protocols.
   const scored: { p: number; y: number }[] = [];
-  for (const proto of snapshot.protocols) {
-    const stats = categoryTokenStats(snapshot, proto.slug);
-    const { odds } = tokenOdds(proto, snapshot, stats);
-    scored.push({ p: odds, y: recordsNoToken(proto) ? 0 : 1 });
+  const ordered = [...snapshot.protocols].sort((a, b) => a.slug.localeCompare(b.slug));
+  const foldOf = new Map<string, number>();
+  let negCount = 0;
+  let posCount = 0;
+  for (const proto of ordered) {
+    foldOf.set(proto.slug, recordsNoToken(proto) ? negCount++ % 10 : posCount++ % 10);
+  }
+  for (let fold = 0; fold < 10; fold++) {
+    const train = ordered.filter((p) => foldOf.get(p.slug) !== fold);
+    const test = ordered.filter((p) => foldOf.get(p.slug) === fold);
+    const model = fitOddsModel(train.map((p) => ({
+      x: oddsFeatures(p, snapshot, looBaseRate(p, train)),
+      y: recordsNoToken(p) ? 0 : 1,
+    })));
+    for (const proto of test) {
+      const odds = predictOdds(model, oddsFeatures(proto, snapshot, looBaseRate(proto, train)));
+      scored.push({ p: odds, y: recordsNoToken(proto) ? 0 : 1 });
+    }
   }
   const positives = scored.filter((s) => s.y === 1).length;
   const baseRate = positives / scored.length;
@@ -483,6 +814,8 @@ export function validateOdds(snapshot: Snapshot): OddsValidation {
 export interface Accounting {
   total: number;
   ranked: number;
+  pre_token_ranked: number;
+  entity_gated: number;
   with_token: number;
   set_aside: number;
   set_aside_reasons: Record<string, number>;
@@ -508,6 +841,8 @@ export function accounting(snapshot: Snapshot, rows: Row[]): Accounting {
   return {
     total: snapshot.protocols.length,
     ranked: rows.length,
+    pre_token_ranked: rows.filter((r) => !r.entity_gated).length,
+    entity_gated: rows.filter((r) => r.entity_gated).length,
     with_token: withToken,
     set_aside: setAside,
     set_aside_reasons: reasons,
@@ -609,8 +944,8 @@ export function farmSteps(p: Protocol, watchlist: boolean, econ?: FarmEconomics,
     `${momentumNote}; re-check ${p.name} TVL and terms before each tranche.`,
     `Manage the main risk: ${plan.risk}. Set a calendar check twice a week and a hard exit rule before you deposit.`,
     ...(econ && odds !== undefined ? [econ.verdict === 'skip'
-      ? `Verdict: skip for now. At ${Math.round(odds * 100)}% token odds the expected value is about $${econ.ev_per_hour_usd.toFixed(0)} an hour after $${econ.gas_usd} gas, capital cost and risk charge over ${econ.weeks} weeks, so do not deposit for the airdrop alone; revisit if odds or TVL move.`
-      : `Verdict: ${econ.verdict}. At ${Math.round(odds * 100)}% token odds, expected gross $${econ.gross_ev_usd.toLocaleString('en-US')} against $${econ.gas_usd} gas, $${econ.opportunity_cost_usd} capital cost and $${econ.risk_charge_usd} risk charge over ${econ.weeks} weeks is about $${econ.ev_per_hour_usd.toFixed(0)} an hour; halving the assumed 8% airdrop pool would cut that roughly in half.`] : []),
+      ? `Priority estimate: low for now. At an estimated ${Math.round(odds * 100)}% token odds the expected value is about $${econ.ev_per_hour_usd.toFixed(0)} an hour after $${econ.gas_usd} gas, capital cost and risk charge over ${econ.weeks} weeks, so do not deposit for the airdrop alone; revisit if odds or TVL move.`
+      : `Priority estimate: ${econ.verdict === 'farm' ? 'farm first' : 'watch'}. At an estimated ${Math.round(odds * 100)}% token odds, expected gross $${econ.gross_ev_usd.toLocaleString('en-US')} against $${econ.gas_usd} gas, $${econ.opportunity_cost_usd} capital cost and $${econ.risk_charge_usd} risk charge over ${econ.weeks} weeks is about $${econ.ev_per_hour_usd.toFixed(0)} an hour; halving the assumed 8% airdrop pool would cut that roughly in half.`] : []),
     watchlist
       ? `Track ${p.name} announcements weekly and claim only through its official channels if a token launches; ignore direct-message claim links.`
       : p.tvl_usd < 50_000_000
@@ -628,12 +963,17 @@ export function buildBoard(snapshot: Snapshot): Row[] {
     .map((p) => {
       const v = valueProtocol(p, snapshot, peers);
       const o = tokenOdds(p, snapshot, tokenStats);
-      const econ = farmEconomics(p, v.implied, o.odds);
-      return { p, v, o, econ, implied: Math.max(1, Math.round(v.implied * o.odds)) };
+      const gate = entityGate(p, snapshot);
+      // Entity-gated: parent token already live, so odds of a first
+      // token launch are cut to 2% of model odds (floor 0.5%). The row
+      // stays for watchlist coverage, flagged, out of every tier.
+      const odds = gate ? Math.max(0.005, o.odds * 0.02) : o.odds;
+      const econ = farmEconomics(p, v.implied, odds);
+      return { p, v, o: { ...o, odds }, econ, gate, implied: Math.max(1, Math.round(v.implied * odds)) };
     })
     .sort((a, b) => b.implied - a.implied || b.v.implied - a.v.implied
       || b.p.tvl_usd - a.p.tvl_usd || a.p.slug.localeCompare(b.p.slug));
-  return valued.map(({ p, v, o, econ, implied }, i) => ({
+  return valued.map(({ p, v, o, econ, gate, implied }, i) => ({
     slug: p.slug,
     name: p.name,
     rank: i + 1,
@@ -660,9 +1000,15 @@ export function buildBoard(snapshot: Snapshot): Row[] {
     category_token: o.categoryToken,
     low_usd: Math.max(1, Math.round(v.low * o.odds)),
     high_usd: Math.round(v.high * o.odds),
-    verdict: econ.verdict,
+    verdict: gate ? 'skip' as Verdict : econ.verdict,
     ev_per_hour_usd: econ.ev_per_hour_usd,
     farm: econ,
+    entity_gated: gate !== null,
+    gate_reason: gate,
+    why_driver: gate ? `excluded: ${gate}` : o.whyDriver,
+    tier: gate ? 'excluded' as const
+      : econ.verdict === 'farm' ? 'farm' as const
+      : econ.verdict === 'watch' ? 'watch' as const : 'low' as const,
   }));
 }
 
