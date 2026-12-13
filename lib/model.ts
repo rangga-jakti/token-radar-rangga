@@ -342,7 +342,7 @@ export function categoryTokenStats(snapshot: Snapshot, excludeSlug?: string): Ca
   return { globalShare, byCategory };
 }
 
-// v6 odds: ridge logistic regression (lambda 20, standardized features,
+// v8 odds: ridge logistic regression (lambda 80, standardized features,
 // deterministic IRLS) trained on recorded token status.
 // v5.1 used 7 features (category base rate, log TVL, age, chains,
 // momentum, missing flags). v6 adds only snapshot-derived peer context,
@@ -360,12 +360,17 @@ export function categoryTokenStats(snapshot: Snapshot, excludeSlug?: string): Ca
 //     recorded status in this snapshot; on the board every row with a
 //     token-bearing sibling is already entity-gated, so the feature
 //     cannot promote a parent-token-live protocol into the ranking.
-// Lambda 20 and this feature set were chosen on repeated stratified
-// 10-fold CV (6 repeats) against the v5.1 set; the paired comparison
+// v8 adds membership flags for the 15 largest categories of the
+// training pool (rebuilt per fold, ties broken by name) and raises
+// lambda to 80. On repeated stratified 10-fold CV that beat lambda 20
+// without the flags on AUC and Brier, and also improved the stricter
+// family-grouped and temporal-cohort stress tests, so the gain is not
+// one lucky split. The paired comparison
 // below re-measures both on identical folds. mcap_usd, gecko_id and
 // symbol are the label and never enter a feature. Odds clamp to
 // [0.03, 0.92]: eventual-launch odds, not a date.
-const ODDS_LAMBDA = 20;
+const ODDS_LAMBDA = 80;
+const TOP_CATEGORY_COUNT = 15;
 const V51_LAMBDA = 5;
 const TOP_CHAINS = [
   'Ethereum', 'Arbitrum', 'Binance', 'Base', 'Solana', 'Avalanche',
@@ -427,6 +432,21 @@ function categoryBaseRate(p: Protocol, pool: OddsPool): number {
 }
 
 const featureCache = new WeakMap<OddsPool, Map<string, number[]>>();
+const topCategoryCache = new WeakMap<OddsPool, string[]>();
+
+// The 15 largest categories of the training pool, ties broken by name
+// so every fold and the board model pick deterministically.
+export function topCategories(pool: OddsPool): string[] {
+  let hit = topCategoryCache.get(pool);
+  if (!hit) {
+    hit = [...pool.byCategory.entries()]
+      .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+      .slice(0, TOP_CATEGORY_COUNT)
+      .map(([name]) => name);
+    topCategoryCache.set(pool, hit);
+  }
+  return hit;
+}
 
 export function oddsFeatures(p: Protocol, snapshot: Snapshot, pool: OddsPool, v51Only = false): number[] {
   let cache = featureCache.get(pool);
@@ -497,6 +517,7 @@ function computeOddsFeatures(p: Protocol, snapshot: Snapshot, pool: OddsPool, v5
     })(),
     p.slug.length / 20,
     /\b[A-Z]{2,}\b/.test(p.name) ? 1 : 0,
+    ...topCategories(pool).map((c) => ((p.category ?? 'Other') === c ? 1 : 0)),
   ];
 }
 
@@ -619,7 +640,8 @@ export function tokenOdds(p: Protocol, snapshot: Snapshot, stats: CategoryTokenS
     const c = model.weights[j + 1]! * (v - model.means[j + 1]!) / model.sds[j + 1]!;
     if (Math.abs(c) > Math.abs(bestVal)) { bestVal = c; best = j; }
   });
-  const whyDriver = `${DRIVER_LABELS[best]} ${bestVal >= 0 ? 'raises' : 'lowers'} odds most`;
+  const labels = [...DRIVER_LABELS, ...topCategories(pool).map((c) => `in ${c}`)];
+  const whyDriver = `${labels[best]} ${bestVal >= 0 ? 'raises' : 'lowers'} odds most`;
   const whyCode = (bestVal >= 0 ? 1 : -1) * (best + 1);
   return { odds, baseRate, categoryN: cat.n, categoryToken: cat.token, whyDriver, whyCode };
 }
