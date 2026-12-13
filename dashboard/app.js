@@ -146,10 +146,20 @@ $('validation').innerHTML =
   + '</b>. Paired repeated CV (10 seeded repeats, identical folds) vs the v5.1 7-feature model: AUC '
   + D.comparison.auc6.toFixed(3) + ' vs ' + D.comparison.auc51.toFixed(3) + ', difference +'
   + D.comparison.diff.toFixed(3) + ' (paired bootstrap interval ' + D.comparison.diffLo.toFixed(3)
-  + ' to ' + D.comparison.diffHi.toFixed(3) + '); v6 features and lambda 20 were chosen on separate repeated CV. '
+  + ' to ' + D.comparison.diffHi.toFixed(3) + '); v6/v7 features and lambda 20 were chosen on separate repeated CV. '
   + 'Leakage audit: mcap/gecko/symbol are the label, never a feature; snapshot-time features post-date launch '
   + 'for token-bearing protocols, so AUC discriminates recorded status, not a launch date. Rows with a '
   + 'token-bearing sibling are entity-gated, so family share cannot promote a parent-token-live protocol. '
+  + '<b>Strict stress tests (v7):</b> family-grouped 10-fold (slug-root groups never split, '
+  + 'no sibling trained on) AUC <b>' + D.strict.groupedAuc.toFixed(3) + '</b>, Brier '
+  + D.strict.groupedBrier.toFixed(3) + ', ECE ' + D.strict.ece.toFixed(3)
+  + ', calibration slope ' + D.strict.slope.toFixed(2)
+  + '; temporal cohort split (train tracked to 2023, test from 2024, n=' + D.strict.temporalTestN
+  + ') AUC ' + D.strict.temporalAuc.toFixed(3)
+  + ', weak under cohort shift and stated as such. Grouped AUC is the honest new-family estimate. '
+  + '<b>Farm pool sensitivity:</b> '
+  + D.sensitivity.map((x) => Math.round(x[0] * 100) + '% pool = ' + x[1] + ' farm / ' + x[2] + ' watch').join(', ')
+  + '. '
   + '<b>Tier rule:</b> farm = net EV/hour at least $25 and odds at least 40%; watch = at least $6; low = the rest; '
   + 'excluded = parent token live (' + A.gated + ' rows, odds cut to 2% of model odds, flagged at the board foot). '
   + 'Rank ranges are p10 to p90 over 200 seeded bootstrap refits of the peer multiples.';
