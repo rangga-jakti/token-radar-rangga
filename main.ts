@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { accounting, bootstrapRankRanges, buildBoard, boardIssue, FARM_ASSUMPTIONS, parseSnapshot, peerStats, validateModel, validateOdds } from './lib/model.ts';
+import { accounting, bootstrapRankRanges, buildBoard, boardIssue, compareOddsModels, FARM_ASSUMPTIONS, parseSnapshot, peerStats, validateModel, validateOdds } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -36,17 +36,18 @@ const peers = peerStats(snapshot);
 const validation = validateModel(snapshot);
 const oddsValidation = validateOdds(snapshot);
 const accounted = accounting(snapshot, rows);
+const comparison = compareOddsModels(snapshot);
 const rankRanges = bootstrapRankRanges(snapshot, rows);
 
 mkdirSync(outDir, { recursive: true });
 
 const round4 = (x: number) => Number(x.toFixed(4));
 const board = {
-  title: `Token Radar v4: launch value x peer token odds, both held-out tested, ${accounted.total} accounted (${accounted.ranked} ranked + ${accounted.with_token} with a token + ${accounted.set_aside} set aside), bootstrap rank ranges, net-per-hour farm verdicts`,
+  title: `Token Radar v5.1: ${accounted.pre_token_ranked} pre-token protocols ranked by calibrated token odds x launch value (CV AUC ${oddsValidation.auc.toFixed(2)}, Brier ${oddsValidation.brier.toFixed(3)} vs ${oddsValidation.base_brier.toFixed(3)} baseline, 90% conformal intervals, ${accounted.entity_gated} parent-token-live excluded)`,
   as_of: snapshot.as_of,
   source: snapshot.source,
   floor_usd: snapshot.floor_usd,
-  method: 'launch value = TVL x shrunk category peer mcap/TVL median x dampened 7d momentum x maturity x chain breadth, band from peer interquartile range; token odds = shrunk category token-bearing share with size, age, breadth and momentum log-odds adjustments; implied_value_usd = launch value x token odds; token-bearing protocols are peers only, never rows',
+  method: 'launch value = TVL x shrunk category peer mcap/TVL median x dampened 7d momentum x maturity x chain breadth, band from peer interquartile range; token odds = ridge logistic regression (lambda 5) on leave-one-out category base rate, log TVL, age, chain count and momentum, trained on recorded token status; implied_value_usd = launch value x token odds; token-bearing protocols are peers only, never rows',
   global_peer_median: round4(peers.globalMedian),
   global_peer_count: peers.globalPeers,
   validation: {
@@ -54,6 +55,11 @@ const board = {
     n: validation.n,
     covered: validation.covered,
     coverage: round4(validation.coverage),
+    conformal_target: validation.conformal_target,
+    conformal_split_coverage: round4(validation.conformal_split_coverage),
+    conformal_low_factor: round4(validation.conformal_low_factor),
+    conformal_high_factor: round4(validation.conformal_high_factor),
+    median_ape: round4(validation.median_ape),
     median_abs_log_error: round4(validation.median_abs_log_error),
     typical_factor: round4(validation.typical_factor),
     within_2x: validation.within_2x,
@@ -64,10 +70,10 @@ const board = {
       coverage: round4(s.coverage),
       median_abs_log_error: round4(s.median_abs_log_error),
     })),
-    note: 'Validates the launch-value estimator and its band. A log-log size-curve alternative was tested leave-one-out and rejected: typical factor 3.69-3.78x against 3.49x for the category median.',
+    note: 'Band is a 90% split-conformal interval on log value from leave-one-out residuals; conformal_split_coverage is its honest split-sample empirical coverage, not a 95% claim. A log-log size-curve alternative was tested leave-one-out and rejected: typical factor 3.69-3.78x against 3.49x for the category median.',
   },
   odds_validation: {
-    method: 'leave-one-out over all snapshot protocols: each removed from its category base rate, odds predicted with the board adjustments, scored against recorded token status',
+    method: 'stratified 10-fold cross-validation over all snapshot protocols: each fold refits the logistic odds model and rebuilds category base rates from the training fold only, scored against recorded token status',
     n: oddsValidation.n,
     positives: oddsValidation.positives,
     brier: round4(oddsValidation.brier),
@@ -79,6 +85,17 @@ const board = {
     })),
     note: 'Validates discrimination on recorded token status in this snapshot, not a future launch date.',
   },
+  odds_comparison_v51_vs_v4: {
+    method: 'paired repeated stratified 10-fold CV, 10 repeats, identical folds; paired bootstrap 1000 resamples of pooled out-of-fold predictions for the AUC difference interval; lambda 5 fixed before evaluation',
+    lambda: comparison.lambda,
+    repeats: comparison.repeats,
+    auc_v51_mean: round4(comparison.auc_v51_mean),
+    auc_v4_mean: round4(comparison.auc_v4_mean),
+    auc_diff_mean: round4(comparison.auc_diff_mean),
+    auc_diff_ci95: comparison.auc_diff_ci95.map(round4),
+    leakage_note: comparison.leakage_note,
+  },
+  tier_rule: 'farm tier: EV/hour >= $25 and odds >= 40%; watch tier: EV/hour >= $6; low: the rest; excluded: parent token already live (entity gate), never farmed for a first token',
   accounting: accounted,
   bootstrap: {
     method: '200 seeded resamples of peer mcap/TVL ratios, category multiples refit, implied values and ranks recomputed; odds held at board values',
@@ -113,6 +130,10 @@ const board = {
     high_usd: r.high_usd,
     multiple: round4(r.multiple),
     verdict: r.verdict,
+    tier: r.tier,
+    entity_gated: r.entity_gated,
+    gate_reason: r.gate_reason,
+    why_driver: r.why_driver,
     ev_per_hour_usd: r.ev_per_hour_usd,
     rank_range_p10_p90: [rankRanges.get(r.slug)!.p10, rankRanges.get(r.slug)!.p90],
     farm_economics: r.farm,
@@ -160,6 +181,10 @@ const data = {
     n: validation.n,
     covered: validation.covered,
     coverage: Number(validation.coverage.toFixed(3)),
+    conformalSplit: Number(validation.conformal_split_coverage.toFixed(3)),
+    conformalLow: Number(validation.conformal_low_factor.toFixed(2)),
+    conformalHigh: Number(validation.conformal_high_factor.toFixed(2)),
+    medianApe: Number(validation.median_ape.toFixed(3)),
     medianAbsLogError: Number(validation.median_abs_log_error.toFixed(3)),
     typicalFactor: Number(validation.typical_factor.toFixed(2)),
     within2x: validation.within_2x,
@@ -175,9 +200,18 @@ const data = {
     baseBrier: Number(oddsValidation.base_brier.toFixed(3)),
     auc: Number(oddsValidation.auc.toFixed(3)),
   },
+  comparison: {
+    auc51: Number(comparison.auc_v51_mean.toFixed(3)),
+    auc4: Number(comparison.auc_v4_mean.toFixed(3)),
+    diff: Number(comparison.auc_diff_mean.toFixed(3)),
+    diffLo: Number(comparison.auc_diff_ci95[0].toFixed(3)),
+    diffHi: Number(comparison.auc_diff_ci95[1].toFixed(3)),
+  },
   accounting: {
     total: accounted.total,
     ranked: accounted.ranked,
+    preToken: accounted.pre_token_ranked,
+    gated: accounted.entity_gated,
     withToken: accounted.with_token,
     setAside: accounted.set_aside,
     reasons: accounted.set_aside_reasons,
@@ -196,6 +230,7 @@ const data = {
     r.farm.capital_usd, r.farm.gas_usd, r.farm.weeks, r.farm.hours,
     r.farm.eligible_wallets, r.farm.opportunity_cost_usd, r.farm.risk_charge_usd,
     rankRanges.get(r.slug)!.p10, rankRanges.get(r.slug)!.p90,
+    r.entity_gated ? 1 : 0, r.why_driver, r.tier,
   ]),
 };
 writeFileSync(
