@@ -146,11 +146,11 @@ $('validation').innerHTML =
   + '</b>. Paired repeated CV (10 seeded repeats, identical folds) vs the v5.1 7-feature model: AUC '
   + D.comparison.auc6.toFixed(3) + ' vs ' + D.comparison.auc51.toFixed(3) + ', difference +'
   + D.comparison.diff.toFixed(3) + ' (paired bootstrap interval ' + D.comparison.diffLo.toFixed(3)
-  + ' to ' + D.comparison.diffHi.toFixed(3) + '); v6/v7 features and lambda 20 were chosen on separate repeated CV. '
+  + ' to ' + D.comparison.diffHi.toFixed(3) + '); v8 features and lambda 80 were chosen on separate repeated CV. '
   + 'Leakage audit: mcap/gecko/symbol are the label, never a feature; snapshot-time features post-date launch '
   + 'for token-bearing protocols, so AUC discriminates recorded status, not a launch date. Rows with a '
   + 'token-bearing sibling are entity-gated, so family share cannot promote a parent-token-live protocol. '
-  + '<b>Strict stress tests (v7):</b> family-grouped 10-fold (slug-root groups never split, '
+  + '<b>Strict stress tests (v8):</b> family-grouped 10-fold (slug-root groups never split, '
   + 'no sibling trained on) AUC <b>' + D.strict.groupedAuc.toFixed(3) + '</b>, Brier '
   + D.strict.groupedBrier.toFixed(3) + ', ECE ' + D.strict.ece.toFixed(3)
   + ', calibration slope ' + D.strict.slope.toFixed(2)
@@ -297,7 +297,7 @@ function oddsParts(r) {
   return [
     ['Category base rate (' + r.catToken + ' of ' + r.catN + ' record a token, leave-one-out shrunk)', r.base + '%'],
     ['Logistic features', 'category/chain/family/cohort share, relative TVL, age, momentum'],
-    ['Model', 'ridge logistic, lambda 20, held-out AUC ' + D.oddsValidation.auc.toFixed(3) + ', Brier ' + D.oddsValidation.brier.toFixed(3)],
+    ['Model', 'ridge logistic, lambda 80, held-out AUC ' + D.oddsValidation.auc.toFixed(3) + ', Brier ' + D.oddsValidation.brier.toFixed(3)],
     ['Estimated token odds (eventual launch, clamped 3% to 92%)', r.odds + '%'],
   ];
 }
