@@ -383,7 +383,7 @@ interface OddsPool {
   byCategoryChain: Map<string, Protocol[]>;
 }
 
-function oddsPool(pool: Protocol[]): OddsPool {
+export function oddsPool(pool: Protocol[]): OddsPool {
   const byCategory = new Map<string, Protocol[]>();
   const byChain = new Map<string, Protocol[]>();
   const byCohort = new Map<string, Protocol[]>();
@@ -428,7 +428,7 @@ function categoryBaseRate(p: Protocol, pool: OddsPool): number {
 
 const featureCache = new WeakMap<OddsPool, Map<string, number[]>>();
 
-function oddsFeatures(p: Protocol, snapshot: Snapshot, pool: OddsPool, v51Only = false): number[] {
+export function oddsFeatures(p: Protocol, snapshot: Snapshot, pool: OddsPool, v51Only = false): number[] {
   let cache = featureCache.get(pool);
   if (!cache) { cache = new Map(); featureCache.set(pool, cache); }
   const key = (v51Only ? 'v51:' : 'v6:') + p.slug;
@@ -783,6 +783,28 @@ const FARM_COSTS: Record<string, { capital: number; gas: number }> = {
   'CDP Manager': { capital: 2000, gas: 25 },
 };
 
+// v7 farm sensitivity: the 8% airdrop pool is an assumption, so the
+// board reports how the farm/watch counts move when the pool halves
+// or grows by half, recomputed row by row from the same economics.
+// A verdict that only survives at 12% is labelled as such by the
+// counts themselves; nothing is tuned to make the farm tier bigger.
+export function farmSensitivity(rows: Row[]): { pool_share: number; farm: number; watch: number }[] {
+  return [0.04, 0.08, 0.12].map((share) => {
+    let farm = 0;
+    let watch = 0;
+    for (const r of rows) {
+      if (r.entity_gated) continue;
+      const scale = share / FARM_ASSUMPTIONS.airdrop_share;
+      const gross = r.farm.gross_ev_usd * scale;
+      const net = gross - r.farm.gas_usd - r.farm.opportunity_cost_usd - r.farm.risk_charge_usd;
+      const evh = net / r.farm.hours;
+      if (evh >= FARM_ASSUMPTIONS.farm_ev_per_hour && r.odds >= FARM_ASSUMPTIONS.farm_min_odds) farm += 1;
+      else if (evh >= FARM_ASSUMPTIONS.watch_ev_per_hour) watch += 1;
+    }
+    return { pool_share: share, farm, watch };
+  });
+}
+
 export function farmEconomics(p: Protocol, launchValueUsd: number, odds: number): FarmEconomics {
   const cost = FARM_COSTS[p.category ?? ''] ?? { capital: 1000, gas: 15 };
   const weeks = p.tvl_usd >= 500_000_000 ? 11 : p.tvl_usd >= 100_000_000 ? 9 : 7;
@@ -1029,6 +1051,123 @@ export function validateOdds(snapshot: Snapshot): OddsValidation {
   return {
     n: scored.length, positives, brier, base_brier: baseBrier,
     auc: wins / (pos.length * neg.length), calibration,
+  };
+}
+
+// v7 stricter odds validation. Plain stratified folds let sibling
+// products of one family sit on both sides of a fold, so the sibling
+// share feature can look stronger than it is on a genuinely new
+// family. Two harder tests, both refitting the model and rebuilding
+// every aggregate from the training side only:
+//   family-grouped 10-fold: every protocol sharing a slug root lands
+//     in the same fold (greedy balance by group size, deterministic),
+//     so no sibling of a held-out protocol was trained on;
+//   temporal cohort split: train on protocols first tracked in 2023
+//     or earlier, score protocols first tracked in 2024 or later,
+//     the direction a radar is actually used in.
+// Calibration is reported as expected calibration error over the
+// grouped out-of-fold predictions plus the calibration slope from a
+// logistic refit of outcome on logit(prediction): slope 1 and ECE 0
+// are perfect, and the numbers are printed whatever they are.
+export interface StrictOddsValidation {
+  grouped_n: number;
+  grouped_positives: number;
+  grouped_groups: number;
+  grouped_brier: number;
+  grouped_auc: number;
+  grouped_ece: number;
+  calibration_slope: number;
+  temporal_train_n: number;
+  temporal_test_n: number;
+  temporal_test_positives: number;
+  temporal_brier: number;
+  temporal_auc: number;
+}
+
+function scoreSet(scored: { p: number; y: number }[]) {
+  const brier = scored.reduce((a, s) => a + (s.p - s.y) ** 2, 0) / scored.length;
+  let ece = 0;
+  for (let d = 0; d < 10; d++) {
+    const bin = scored.filter((s) => Math.min(9, Math.floor(s.p * 10)) === d);
+    if (!bin.length) continue;
+    const pred = bin.reduce((a, s) => a + s.p, 0) / bin.length;
+    const obs = bin.reduce((a, s) => a + s.y, 0) / bin.length;
+    ece += (bin.length / scored.length) * Math.abs(pred - obs);
+  }
+  return { brier, auc: aucOf(scored), ece };
+}
+
+function calibrationSlope(scored: { p: number; y: number }[]): number {
+  // Logistic refit y ~ a + b * logit(p) by the same IRLS core.
+  const rows = scored.map((s) => ({
+    x: [1, logit(clamp(s.p, 0.001, 0.999))],
+    y: s.y,
+  }));
+  const model = fitOddsModel(rows, 0.001);
+  return model.weights[1]! / model.sds[1]!;
+}
+
+export function validateOddsStrict(snapshot: Snapshot): StrictOddsValidation {
+  const ordered = [...snapshot.protocols].sort((a, b) => a.slug.localeCompare(b.slug));
+  const groups = new Map<string, Protocol[]>();
+  for (const p of ordered) {
+    const root = p.slug.split('-')[0]!;
+    const list = groups.get(root) ?? [];
+    list.push(p);
+    groups.set(root, list);
+  }
+  const foldOf = new Map<string, number>();
+  const foldSizes = Array(10).fill(0) as number[];
+  const sortedGroups = [...groups.entries()]
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  for (const [, members] of sortedGroups) {
+    let fold = 0;
+    for (let f = 1; f < 10; f++) if (foldSizes[f]! < foldSizes[fold]!) fold = f;
+    for (const p of members) foldOf.set(p.slug, fold);
+    foldSizes[fold]! += members.length;
+  }
+  const grouped: { p: number; y: number }[] = [];
+  for (let fold = 0; fold < 10; fold++) {
+    const train = ordered.filter((p) => foldOf.get(p.slug) !== fold);
+    const test = ordered.filter((p) => foldOf.get(p.slug) === fold);
+    const pool = oddsPool(train);
+    const model = fitOddsModel(train.map((p) => ({
+      x: oddsFeatures(p, snapshot, pool),
+      y: recordsNoToken(p) ? 0 : 1,
+    })));
+    for (const proto of test) {
+      grouped.push({
+        p: predictOdds(model, oddsFeatures(proto, snapshot, pool)),
+        y: recordsNoToken(proto) ? 0 : 1,
+      });
+    }
+  }
+  const g = scoreSet(grouped);
+  const trainT = ordered.filter((p) => p.listed_at !== null && p.listed_at < '2024-01-01');
+  const testT = ordered.filter((p) => p.listed_at !== null && p.listed_at >= '2024-01-01');
+  const poolT = oddsPool(trainT);
+  const modelT = fitOddsModel(trainT.map((p) => ({
+    x: oddsFeatures(p, snapshot, poolT),
+    y: recordsNoToken(p) ? 0 : 1,
+  })));
+  const temporal = testT.map((proto) => ({
+    p: predictOdds(modelT, oddsFeatures(proto, snapshot, poolT)),
+    y: recordsNoToken(proto) ? 0 : 1,
+  }));
+  const t = scoreSet(temporal);
+  return {
+    grouped_n: grouped.length,
+    grouped_positives: grouped.filter((s) => s.y === 1).length,
+    grouped_groups: groups.size,
+    grouped_brier: g.brier,
+    grouped_auc: g.auc,
+    grouped_ece: g.ece,
+    calibration_slope: calibrationSlope(grouped),
+    temporal_train_n: trainT.length,
+    temporal_test_n: testT.length,
+    temporal_test_positives: temporal.filter((s) => s.y === 1).length,
+    temporal_brier: t.brier,
+    temporal_auc: t.auc,
   };
 }
 
