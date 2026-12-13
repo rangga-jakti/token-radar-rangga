@@ -1,4 +1,4 @@
-# Token Radar v5.1: 173 pre-token protocols ranked by calibrated token odds x launch value (CV AUC 0.76, Brier 0.197 vs 0.248 baseline, 90% conformal intervals, 24 parent-token-live excluded)
+# Token Radar v6: WF median x1.60 launch value, token odds Brier 0.155/AUC 0.856 held-out, 758 accounted, farm net $/hr with bootstrap rank ranges
 
 [![make.fun Token Radar](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/rangga-jakti/token-radar-rangga/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
@@ -28,22 +28,37 @@ Two stages, shown separately on every row:
   is a 90% split-conformal interval on log value, calibrated from
   leave-one-out log residuals of the same estimator.
   Token-bearing protocols are the peer set only, never board rows.
-- Token odds are a ridge logistic regression (lambda 5, standardized
-  features) trained on recorded token status. Features: logit of the
-  leave-one-out category token-bearing share shrunk toward the
-  snapshot-wide share, log TVL, time tracked with no token recorded,
-  chain count and 7-day momentum, with missing-data flags. Odds are
-  clamped to 3% to 92%: estimated eventual-launch odds, not a date.
+- Token odds are a ridge logistic regression (lambda 20, standardized
+  features, IRLS) trained on recorded token status. Beyond the v5.1
+  set (category base rate, log TVL, age, chains, momentum) v6 reads
+  peer context from the snapshot alone: TVL relative to its category
+  (median gap, percentile, share), shrunk token-bearing share of its
+  chains and of its category on each chain, top-chain flags, listing
+  cohort share, and sibling-family token share (products sharing the
+  slug root or first name word). Every aggregate excludes the protocol
+  itself and is rebuilt from the training fold in validation; mcap,
+  gecko and symbol are the label and never a feature. Odds clamp to
+  3% to 92%: eventual-launch odds, not a date. Every board row with a
+  token-bearing sibling is already entity-gated (tested), so family
+  share cannot promote a parent-token-live protocol into the ranking.
 - Farm priorities are costed estimates, not verdicts: expected value
   per hour from an assumed 8% airdrop pool, eligible wallets scaling
   with the square root of TVL, a 2x activity boost, 1.5x sybil
   dilution, minus gas, capital opportunity cost at 5% a year and a
   1.5% risk charge, over 2 setup hours plus 45 minutes a week.
-  Farm tier needs $25/hr and 40% odds; watch needs $6/hr; the rest
-  are low priority. On this snapshot that is 8 farm, 32 watch,
-  133 low and 24 excluded of 197 rows.
+  Farm tier needs $25/hr net and 40% odds; watch needs $6/hr; the
+  rest are low priority. On this snapshot that is 5 farm, 23 watch,
+  145 low and 24 excluded of 197 rows.
 
 ## Held-out validation
+
+Value walk-forward, expanding window ordered by `listed_at`: the first
+20 dated traded peers form the peer set, each later batch of 5 is
+predicted from protocols tracked before it (n=36, 8 folds). Median
+actual over predicted is x1.60, typical miss 3.85x, 9 of 36 within 2x.
+A temporal-ordering proxy on snapshot-time TVL and market cap, not a
+launch-day backtest; the board does not apply the x1.60 uplift, so
+launch values stay conservative.
 
 Leave-one-out over the 74 token-bearing peers the multiples are built
 from: each peer is removed, the peer stats rebuilt, and its market cap
@@ -64,19 +79,19 @@ tested the same way and rejected: typical miss 3.69x to 3.78x against
 
 Token odds are validated by stratified 10-fold cross-validation over
 all 758 snapshot protocols: each fold refits the logistic model and
-rebuilds category base rates from the training fold only, then scores
-the held-out fold against recorded token status. Brier 0.197 against
-0.248 for the base rate, AUC 0.763, with per-decile calibration in
-`board.json`. Paired repeated stratified 10-fold CV (10 repeats,
-identical folds) against the v4 heuristic: AUC 0.763 vs 0.680,
-difference +0.084 with paired bootstrap interval 0.052 to 0.117;
-lambda 5 was fixed before any evaluation, not tuned on these folds.
-Leakage audit, stated plainly: features are snapshot-time values,
-and for token-bearing protocols TVL, momentum, chain count and
-tracked age post-date their launch, so this AUC discriminates
-recorded token status in one snapshot, not pre-launch prediction.
-No protocol's own outcome enters its own feature: category base
-rates are leave-one-out and rebuilt from training folds only.
+rebuilds every aggregate (category, chain, sibling-family, cohort
+token share) from the training fold only, then scores the held-out
+fold against recorded token status. Brier 0.155 against 0.248 for
+the base rate, AUC 0.856, with per-decile calibration in
+`board.json`. Paired repeated stratified 10-fold CV (10 seeded
+repeats, identical folds) against the v5.1 7-feature model: AUC
+0.847 vs 0.768, difference +0.080 with paired bootstrap interval
+0.048 to 0.098; v6 features and lambda 20 were chosen on separate
+repeated CV, so the paired figure is a comparison, not an untouched
+estimate. Leakage audit, stated plainly: features are snapshot-time
+values and post-date launch for token-bearing protocols, so this AUC
+discriminates recorded token status in one snapshot, not pre-launch
+prediction. No protocol's own outcome enters its own feature.
 
 Accounting: 758 = 173 pre-token ranked + 24 entity-gated + 416 with
 a token (the peer set) + 145 set aside by the candidate filter, with
@@ -85,11 +100,11 @@ reasons counted on the dashboard. Rank ranges are p10 to p90 over
 row. Money is displayed rounded, odds as whole percents, no false
 precision.
 
-The dashboard is static and offline: a sortable, filterable board
-(category, chain, segment, farm verdict, TVL, growth), a detail view
-per protocol with the launch-value breakdown, odds arithmetic, farm
-economics and sensitivity, and a farm plan with capital, cadence, cost
-and risk for every row. The watchlist ($50M TVL floor, no token
+The dashboard is static and offline, and its whole source fits the
+65,536-byte dossier text: a ranked board with the detail view beside
+it, filters (search, category, chain, segment, farm tier, TVL,
+growth), sorting, an odds versus farm EV quadrant, and held-out
+validation plus the 758 accounting audit below the board. The watchlist ($50M TVL floor, no token
 recorded) is covered in full, 40 of 40, and early protocols below the
 floor are ranked beside it.
 

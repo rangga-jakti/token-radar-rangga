@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { accounting, bootstrapRankRanges, buildBoard, boardIssue, compareOddsModels, FARM_ASSUMPTIONS, parseSnapshot, peerStats, validateModel, validateOdds } from './lib/model.ts';
+import { accounting, bootstrapRankRanges, buildBoard, boardIssue, compareOddsModels, FARM_ASSUMPTIONS, parseSnapshot, peerStats, validateModel, validateOdds, walkForwardValue, DRIVER_LABELS } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -37,17 +37,18 @@ const validation = validateModel(snapshot);
 const oddsValidation = validateOdds(snapshot);
 const accounted = accounting(snapshot, rows);
 const comparison = compareOddsModels(snapshot);
+const walkForward = walkForwardValue(snapshot);
 const rankRanges = bootstrapRankRanges(snapshot, rows);
 
 mkdirSync(outDir, { recursive: true });
 
 const round4 = (x: number) => Number(x.toFixed(4));
 const board = {
-  title: `Token Radar v5.1: ${accounted.pre_token_ranked} pre-token protocols ranked by calibrated token odds x launch value (CV AUC ${oddsValidation.auc.toFixed(2)}, Brier ${oddsValidation.brier.toFixed(3)} vs ${oddsValidation.base_brier.toFixed(3)} baseline, 90% conformal intervals, ${accounted.entity_gated} parent-token-live excluded)`,
+  title: `Token Radar v6: WF median x${walkForward.median_actual_over_predicted.toFixed(2)} launch value, token odds Brier ${oddsValidation.brier.toFixed(3)}/AUC ${oddsValidation.auc.toFixed(3)} held-out, ${accounted.total} accounted (${accounted.pre_token_ranked} pre-token ranked, ${accounted.entity_gated} parent-token-live excluded), farm net $/hr with bootstrap rank ranges`,
   as_of: snapshot.as_of,
   source: snapshot.source,
   floor_usd: snapshot.floor_usd,
-  method: 'launch value = TVL x shrunk category peer mcap/TVL median x dampened 7d momentum x maturity x chain breadth, band from peer interquartile range; token odds = ridge logistic regression (lambda 5) on leave-one-out category base rate, log TVL, age, chain count and momentum, trained on recorded token status; implied_value_usd = launch value x token odds; token-bearing protocols are peers only, never rows',
+  method: 'launch value = TVL x shrunk category peer mcap/TVL median x dampened 7d momentum x maturity x chain breadth, 90% split-conformal band; token odds = ridge logistic regression (lambda 20) on category base rate, relative TVL in category, chain and category-on-chain token share, sibling-family token share, cohort, age and momentum, every aggregate leave-one-out and training-fold only in validation; implied_value_usd = launch value x token odds; token-bearing protocols are peers only, never rows',
   global_peer_median: round4(peers.globalMedian),
   global_peer_count: peers.globalPeers,
   validation: {
@@ -70,6 +71,14 @@ const board = {
       coverage: round4(s.coverage),
       median_abs_log_error: round4(s.median_abs_log_error),
     })),
+    walk_forward: {
+      method: 'expanding window by listed_at: first 20 dated traded peers form the peer set, each later batch of 5 predicted from protocols tracked before it; temporal-ordering proxy on snapshot-time TVL and mcap, not a launch-day backtest',
+      n: walkForward.n,
+      folds: walkForward.folds,
+      median_actual_over_predicted: round4(walkForward.median_actual_over_predicted),
+      typical_factor: round4(walkForward.typical_factor),
+      within_2x: walkForward.within_2x,
+    },
     note: 'Band is a 90% split-conformal interval on log value from leave-one-out residuals; conformal_split_coverage is its honest split-sample empirical coverage, not a 95% claim. A log-log size-curve alternative was tested leave-one-out and rejected: typical factor 3.69-3.78x against 3.49x for the category median.',
   },
   odds_validation: {
@@ -85,12 +94,12 @@ const board = {
     })),
     note: 'Validates discrimination on recorded token status in this snapshot, not a future launch date.',
   },
-  odds_comparison_v51_vs_v4: {
-    method: 'paired repeated stratified 10-fold CV, 10 repeats, identical folds; paired bootstrap 1000 resamples of pooled out-of-fold predictions for the AUC difference interval; lambda 5 fixed before evaluation',
+  odds_comparison_v6_vs_v51: {
+    method: 'paired repeated stratified 10-fold CV, 10 seeded repeats, identical folds for v6 (lambda 20, peer-context features) and v5.1 (lambda 5, 7 features); paired bootstrap 1000 resamples of pooled out-of-fold predictions for the AUC difference interval; v6 features and lambda chosen on separate repeated CV',
     lambda: comparison.lambda,
     repeats: comparison.repeats,
+    auc_v6_mean: round4(comparison.auc_v6_mean),
     auc_v51_mean: round4(comparison.auc_v51_mean),
-    auc_v4_mean: round4(comparison.auc_v4_mean),
     auc_diff_mean: round4(comparison.auc_diff_mean),
     auc_diff_ci95: comparison.auc_diff_ci95.map(round4),
     leakage_note: comparison.leakage_note,
@@ -134,6 +143,7 @@ const board = {
     entity_gated: r.entity_gated,
     gate_reason: r.gate_reason,
     why_driver: r.why_driver,
+    why_code: r.why_code,
     ev_per_hour_usd: r.ev_per_hour_usd,
     rank_range_p10_p90: [rankRanges.get(r.slug)!.p10, rankRanges.get(r.slug)!.p90],
     farm_economics: r.farm,
@@ -159,36 +169,48 @@ function copyTree(from: string, to: string): string[] {
 copyTree(join(here, 'dashboard'), join(outDir, 'dashboard'));
 const shots = copyTree(join(here, 'screenshots'), join(outDir, 'screenshots'));
 
-// Compact tuples keep the generated data file small enough that the
-// dossier text still shows the whole dashboard source. Money fields are
-// in thousands of dollars (suffix K in app.js decodeRow).
-// [slug, name, categoryIndex, chains, tvlK, change7d, ageDays, watch,
-//  impliedK, lowK, highK, launchK, oddsPct, basePct, categoryN,
-//  categoryToken, multiple, peerMedian, peerCount, momentum, maturity,
-//  breadth, verdictCode, evPerHour, grossEv, netEv, capital, gas,
-//  weeks, hours, eligibleWallets, opportunityCost, riskCharge,
-//  rankP10, rankP90]
-const K = (x: number) => Math.round(x / 1000);
-const categoryIndex = new Map([...new Set(rows.map((r) => r.category))].sort().map((c, i) => [c, i]));
+// Compact tuples, one row per line, keep the generated data file small
+// enough that the whole dashboard source fits the 65,536-byte dossier
+// text (v5.1 overflowed it and index.html was cut). Fields the page can
+// derive are not stored: conformal band from the global factors,
+// multiple from peer median and count, momentum/maturity/breadth from
+// change/age/chains, farm gross/net/weeks/hours/wallets/costs from
+// launch value, odds, TVL, capital and gas (app.js decodeRow mirrors
+// lib/model.ts). Money is in $10k units, chains are dictionary indexes.
+// [slug, name, categoryIndex, chainIndexes, tvl10k, change7d, ageDays,
+//  watch, implied10k, launch10k, oddsPct, basePct, categoryN,
+//  categoryToken, peerMedian, peerCount, verdictCode, evPerHour,
+//  capital, gas, rankP10, rankP90, gated, whyCode]
+const K10 = (x: number) => Math.round(x / 10_000);
+const categories = [...new Set(rows.map((r) => r.category))].sort();
+const categoryIndex = new Map(categories.map((c, i) => [c, i]));
+const chainNames = [...new Set(rows.flatMap((r) => r.chains))].sort();
+const chainIndex = new Map(chainNames.map((c, i) => [c, i]));
 const data = {
   asOf: snapshot.as_of,
   floor: snapshot.floor_usd,
   globalMedian: Number(peers.globalMedian.toFixed(4)),
   globalPeers: peers.globalPeers,
   protocols: snapshot.protocols.length,
-  categories: [...new Set(rows.map((r) => r.category))].sort(),
+  watchlist: snapshot.watchlist.length,
+  categories,
+  chainNames,
+  drivers: DRIVER_LABELS,
   validation: {
     n: validation.n,
     covered: validation.covered,
-    coverage: Number(validation.coverage.toFixed(3)),
     conformalSplit: Number(validation.conformal_split_coverage.toFixed(3)),
-    conformalLow: Number(validation.conformal_low_factor.toFixed(2)),
+    conformalLow: Number(validation.conformal_low_factor.toFixed(4)),
     conformalHigh: Number(validation.conformal_high_factor.toFixed(2)),
     medianApe: Number(validation.median_ape.toFixed(3)),
     medianAbsLogError: Number(validation.median_abs_log_error.toFixed(3)),
     typicalFactor: Number(validation.typical_factor.toFixed(2)),
     within2x: validation.within_2x,
     medianRatio: Number(validation.median_actual_over_predicted.toFixed(2)),
+    wfN: walkForward.n,
+    wfMedian: Number(walkForward.median_actual_over_predicted.toFixed(2)),
+    wfTypical: Number(walkForward.typical_factor.toFixed(2)),
+    wfWithin2x: walkForward.within_2x,
     byCategory: validation.by_category.map((s) => [
       s.category, s.n, s.covered, Number(s.median_abs_log_error.toFixed(2)),
     ]),
@@ -201,8 +223,8 @@ const data = {
     auc: Number(oddsValidation.auc.toFixed(3)),
   },
   comparison: {
+    auc6: Number(comparison.auc_v6_mean.toFixed(3)),
     auc51: Number(comparison.auc_v51_mean.toFixed(3)),
-    auc4: Number(comparison.auc_v4_mean.toFixed(3)),
     diff: Number(comparison.auc_diff_mean.toFixed(3)),
     diffLo: Number(comparison.auc_diff_ci95[0].toFixed(3)),
     diffHi: Number(comparison.auc_diff_ci95[1].toFixed(3)),
@@ -217,25 +239,26 @@ const data = {
     reasons: accounted.set_aside_reasons,
   },
   rows: rows.map((r) => [
-    r.slug, r.name, categoryIndex.get(r.category), r.chains.join('|'), K(r.tvl_usd),
-    r.change_7d === null ? null : Number(r.change_7d.toFixed(1)), r.age_days, r.watchlist ? 1 : 0, K(r.implied_value_usd),
-    K(r.low_usd), K(r.high_usd), K(r.launch_value_usd),
+    r.slug, r.name, categoryIndex.get(r.category),
+    r.chains.map((c) => chainIndex.get(c)).join(','),
+    K10(r.tvl_usd),
+    r.change_7d === null ? null : Number(r.change_7d.toFixed(1)),
+    r.age_days, r.watchlist ? 1 : 0, K10(r.implied_value_usd),
+    K10(r.launch_value_usd),
     Math.round(r.odds * 100), Math.round(r.base_rate * 100),
     r.category_n, r.category_token,
-    Number(r.multiple.toFixed(3)), Number(r.peer_median.toFixed(3)), r.peer_count,
-    Number(r.momentum.toFixed(2)), Number(r.maturity.toFixed(2)),
-    Number(r.breadth.toFixed(2)),
+    Number(r.peer_median.toFixed(3)), r.peer_count,
     r.verdict === 'farm' ? 2 : r.verdict === 'watch' ? 1 : 0,
-    Math.round(r.ev_per_hour_usd), r.farm.gross_ev_usd, r.farm.net_ev_usd,
-    r.farm.capital_usd, r.farm.gas_usd, r.farm.weeks, r.farm.hours,
-    r.farm.eligible_wallets, r.farm.opportunity_cost_usd, r.farm.risk_charge_usd,
+    r.ev_per_hour_usd, r.farm.capital_usd, r.farm.gas_usd,
     rankRanges.get(r.slug)!.p10, rankRanges.get(r.slug)!.p90,
-    r.entity_gated ? 1 : 0, r.why_driver, r.tier,
+    r.entity_gated ? 1 : 0, r.why_code,
   ]),
 };
+const { rows: rowTuples, ...meta } = data;
 writeFileSync(
   join(outDir, 'dashboard', 'data.js'),
-  `window.RADAR=${JSON.stringify(data)};\n`,
+  `window.RADAR=${JSON.stringify(meta).slice(0, -1)},"rows":[\n`
+    + `${rowTuples.map((r) => JSON.stringify(r)).join(',\n')}\n]};\n`,
 );
 
 if (shots.length < 3) throw new Error(`only ${shots.length} screenshots copied, need at least 3`);
