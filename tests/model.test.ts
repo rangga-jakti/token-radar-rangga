@@ -216,7 +216,7 @@ test('entity gate excludes parent-token-live protocols from tiers', () => {
 
 test('paired AUC comparison beats v5.1 with interval above zero', () => {
   const c = compareOddsModels(snapshot);
-  assert.equal(c.lambda, 20);
+  assert.equal(c.lambda, 80);
   assert.equal(c.repeats, 10);
   assert.ok(c.auc_v6_mean > c.auc_v51_mean, `${c.auc_v6_mean} vs ${c.auc_v51_mean}`);
   assert.ok(c.auc_diff_ci95[0] > 0, `diff CI ${c.auc_diff_ci95}`);
