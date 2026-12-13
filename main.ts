@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { accounting, bootstrapRankRanges, buildBoard, boardIssue, compareOddsModels, FARM_ASSUMPTIONS, parseSnapshot, peerStats, validateModel, validateOdds, validateOddsStrict, farmSensitivity, walkForwardValue, DRIVER_LABELS } from './lib/model.ts';
+import { accounting, bootstrapRankRanges, buildBoard, boardIssue, compareOddsModels, FARM_ASSUMPTIONS, oddsPool, parseSnapshot, peerStats, topCategories, validateModel, validateOdds, validateOddsStrict, farmSensitivity, walkForwardValue, DRIVER_LABELS } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -45,11 +45,11 @@ mkdirSync(outDir, { recursive: true });
 
 const round4 = (x: number) => Number(x.toFixed(4));
 const board = {
-  title: `Token Radar v7: WF median x${walkForward.median_actual_over_predicted.toFixed(2)} launch value, token odds Brier ${oddsValidation.brier.toFixed(3)}/AUC ${oddsValidation.auc.toFixed(3)} held-out, family-grouped AUC ${strictOdds.grouped_auc.toFixed(3)} stress test, ${accounted.total} accounted (${accounted.pre_token_ranked} pre-token ranked, ${accounted.entity_gated} parent-token-live excluded), farm net $/hr with bootstrap rank ranges and pool sensitivity`,
+  title: `Token Radar v8: WF median x${walkForward.median_actual_over_predicted.toFixed(2)} launch value, token odds Brier ${oddsValidation.brier.toFixed(3)}/AUC ${oddsValidation.auc.toFixed(3)} held-out, family-grouped AUC ${strictOdds.grouped_auc.toFixed(3)} stress test, ${accounted.total} accounted (${accounted.pre_token_ranked} pre-token ranked, ${accounted.entity_gated} parent-token-live excluded), farm net $/hr with bootstrap rank ranges and pool sensitivity`,
   as_of: snapshot.as_of,
   source: snapshot.source,
   floor_usd: snapshot.floor_usd,
-  method: 'launch value = TVL x shrunk category peer mcap/TVL median x dampened 7d momentum x maturity x chain breadth, 90% split-conformal band; token odds = ridge logistic regression (lambda 20) on category base rate, relative TVL in category, chain and category-on-chain token share, sibling-family token share, cohort, age and momentum, every aggregate leave-one-out and training-fold only in validation; implied_value_usd = launch value x token odds; token-bearing protocols are peers only, never rows',
+  method: 'launch value = TVL x shrunk category peer mcap/TVL median x dampened 7d momentum x maturity x chain breadth, 90% split-conformal band; token odds = ridge logistic regression (lambda 80) on category base rate, top-15 category flags, relative TVL in category, chain and category-on-chain token share, sibling-family token share, cohort, age and momentum, every aggregate leave-one-out and training-fold only in validation; implied_value_usd = launch value x token odds; token-bearing protocols are peers only, never rows',
   global_peer_median: round4(peers.globalMedian),
   global_peer_count: peers.globalPeers,
   validation: {
@@ -110,7 +110,7 @@ const board = {
     },
   },
   odds_comparison_v6_vs_v51: {
-    method: 'paired repeated stratified 10-fold CV, 10 seeded repeats, identical folds for v6 (lambda 20, peer-context features) and v5.1 (lambda 5, 7 features); paired bootstrap 1000 resamples of pooled out-of-fold predictions for the AUC difference interval; v6 features and lambda chosen on separate repeated CV',
+    method: 'paired repeated stratified 10-fold CV, 10 seeded repeats, identical folds for v8 (lambda 80, peer-context plus top-15 category flags) and v5.1 (lambda 5, 7 features); paired bootstrap 1000 resamples of pooled out-of-fold predictions for the AUC difference interval; v8 features and lambda chosen on separate repeated CV',
     lambda: comparison.lambda,
     repeats: comparison.repeats,
     auc_v6_mean: round4(comparison.auc_v6_mean),
@@ -211,7 +211,7 @@ const data = {
   watchlist: snapshot.watchlist.length,
   categories,
   chainNames,
-  drivers: DRIVER_LABELS,
+  drivers: [...DRIVER_LABELS, ...topCategories(oddsPool(snapshot.protocols)).map((c) => `in ${c}`)],
   validation: {
     n: validation.n,
     covered: validation.covered,
