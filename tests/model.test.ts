@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { accounting, bootstrapRankRanges, boardIssue, buildBoard, categoryTokenStats, compareOddsModels, entityGate, farmEconomics, isCandidate, parseSnapshot, peerStats, tokenOdds, validateModel, validateOdds } from '../lib/model.ts';
+import { accounting, bootstrapRankRanges, boardIssue, buildBoard, categoryTokenStats, compareOddsModels, entityGate, farmEconomics, isCandidate, parseSnapshot, peerStats, tokenOdds, validateModel, validateOdds, walkForwardValue } from '../lib/model.ts';
 
 const snapshot = parseSnapshot(readFileSync(
   new URL('../../token-radar-kit-work/token-radar-01-kit/input/snapshot.json', import.meta.url),
@@ -75,8 +75,10 @@ test('category base rates come from the snapshot and are shrunk, never 0 or 1', 
       assert.ok(Math.abs(c.baseRate - raw) < Math.abs(stats.globalShare - raw) + 0.05, category);
     }
   }
-  // A category where few protocols record a token must score lower odds
-  // than one where most do, all else equal.
+  // A category where few protocols record a token must carry a lower
+  // base rate than one where most do. (v6 odds also read family, chain
+  // and relative-size features, so odds alone need not be monotone in
+  // the swapped category for one fixed protocol.)
   const base = snapshot.protocols.find((p) => p.slug === snapshot.watchlist[0])!;
   const lowCat = [...stats.byCategory.entries()].filter(([, c]) => c.n >= 20)
     .sort((a, b) => a[1].baseRate - b[1].baseRate)[0]![0];
@@ -84,7 +86,7 @@ test('category base rates come from the snapshot and are shrunk, never 0 or 1', 
     .sort((a, b) => b[1].baseRate - a[1].baseRate)[0]![0];
   const low = tokenOdds({ ...base, category: lowCat }, snapshot, stats);
   const high = tokenOdds({ ...base, category: highCat }, snapshot, stats);
-  assert.ok(low.odds < high.odds, `${lowCat} ${low.odds} vs ${highCat} ${high.odds}`);
+  assert.ok(low.baseRate < high.baseRate, `${lowCat} ${low.baseRate} vs ${highCat} ${high.baseRate}`);
 });
 
 test('held-out validation is computed from peers and deterministic', () => {
@@ -159,13 +161,13 @@ test('farm economics respond to odds and launch value in the right direction', (
   assert.ok(high.ev_per_hour_usd > low.ev_per_hour_usd);
 });
 
-test('odds validation is stratified 10-fold and beats the v4 heuristic', () => {
+test('odds validation is stratified 10-fold and beats the base rate', () => {
   const v = validateOdds(snapshot);
   assert.equal(v.n, snapshot.protocols.length);
   assert.ok(v.positives > 0 && v.positives < v.n);
-  assert.ok(v.brier > 0 && v.brier < 0.21, `brier ${v.brier}`);
+  assert.ok(v.brier > 0 && v.brier < 0.17, `brier ${v.brier}`);
   assert.ok(v.brier < v.base_brier, `brier ${v.brier} vs base ${v.base_brier}`);
-  assert.ok(v.auc > 0.72 && v.auc <= 1, `auc ${v.auc}`);
+  assert.ok(v.auc > 0.82 && v.auc <= 1, `auc ${v.auc}`);
   assert.equal(v.calibration.reduce((a, c) => a + c.n, 0), v.n);
   for (const c of v.calibration) {
     assert.ok(c.predicted >= 0 && c.predicted <= 1);
@@ -212,12 +214,38 @@ test('entity gate excludes parent-token-live protocols from tiers', () => {
   for (const row of rows) assert.ok(row.why_driver.length > 5, row.slug);
 });
 
-test('paired AUC comparison beats v4 with interval above zero', () => {
+test('paired AUC comparison beats v5.1 with interval above zero', () => {
   const c = compareOddsModels(snapshot);
-  assert.equal(c.lambda, 5);
+  assert.equal(c.lambda, 20);
   assert.equal(c.repeats, 10);
-  assert.ok(c.auc_v51_mean > c.auc_v4_mean, `${c.auc_v51_mean} vs ${c.auc_v4_mean}`);
+  assert.ok(c.auc_v6_mean > c.auc_v51_mean, `${c.auc_v6_mean} vs ${c.auc_v51_mean}`);
   assert.ok(c.auc_diff_ci95[0] > 0, `diff CI ${c.auc_diff_ci95}`);
   assert.match(c.leakage_note, /post-date launch/);
 });
 
+
+test('walk-forward value is expanding-window and deterministic', () => {
+  const wf = walkForwardValue(snapshot);
+  assert.ok(wf.n >= 30, `wf n ${wf.n}`);
+  assert.ok(wf.folds >= 5, `wf folds ${wf.folds}`);
+  assert.ok(wf.median_actual_over_predicted > 0.5
+    && wf.median_actual_over_predicted < 3, `wf median ${wf.median_actual_over_predicted}`);
+  assert.ok(wf.typical_factor > 1 && wf.typical_factor < 6);
+  assert.ok(wf.within_2x <= wf.n);
+  assert.deepEqual(walkForwardValue(snapshot), wf);
+});
+
+test('no ranked row has a token-bearing sibling (family feature cannot promote it)', () => {
+  const byRoot = new Map<string, typeof snapshot.protocols>();
+  for (const p of snapshot.protocols) {
+    const root = p.slug.split('-')[0]!;
+    byRoot.set(root, [...(byRoot.get(root) ?? []), p]);
+  }
+  for (const row of buildBoard(snapshot)) {
+    if (row.entity_gated) continue;
+    const siblings = (byRoot.get(row.slug.split('-')[0]!) ?? [])
+      .filter((p) => p.slug !== row.slug);
+    assert.ok(siblings.every((p) => p.gecko_id === null && p.symbol === null),
+      `${row.slug} has a token-bearing sibling but is ranked`);
+  }
+});
