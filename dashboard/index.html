@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar v5.1: 173 pre-token protocols ranked by calibrated token odds x launch value, CV AUC 0.76, 90% conformal intervals</title>
+<title>Token Radar v6: WF median x1.60 launch value, token odds Brier 0.155/AUC 0.856 held-out, 758 accounted, farm net $/hr</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -11,8 +11,8 @@
   <div class="brand">
     <div class="mark" aria-hidden="true"><span></span></div>
     <div>
-      <h1>Token Radar v5.1</h1>
-      <p>173 pre-token protocols ranked by calibrated token odds x launch value (CV AUC 0.76, Brier 0.197 vs 0.248 baseline, 90% conformal intervals, 24 parent-token-live excluded).</p>
+      <h1>Token Radar v6</h1>
+      <p>WF median x1.60 launch value, token odds Brier 0.155 / AUC 0.856 held-out, 758 accounted: 173 pre-token ranked, 24 parent-token-live excluded, farm net $/hr on every row.</p>
     </div>
   </div>
   <div class="headstats" id="headstats"></div>
@@ -23,26 +23,11 @@
     <strong>Implied value</strong> = launch value &times; token odds
     <span class="formula-note">launch value = TVL &times; category multiple &times; momentum &times; maturity &times; chain breadth</span>
   </div>
-  <p>Launch value is what a token would be worth if it launched on today's record: the category
-  multiple is the median market-cap-to-TVL of token-bearing peers in the same category, shrunk toward the
-  global peer median when a category has few traded peers, and the band is a 90% split-conformal interval on log value.
-  Token odds are a ridge logistic regression trained on recorded token status: leave-one-out category
-  base rate, log TVL, age, chain count and momentum, validated by stratified 10-fold cross-validation
-  (AUC 0.763, Brier 0.197). Every row shows launch value,
-  odds, and their product separately. Traded protocols are peers only, never rows. Watchlist is the $50M
-  floor with no token recorded; early protocols below it are ranked beside it.</p>
-  <div class="validation" id="validation" aria-label="Held-out validation"></div>
-  <div class="audit" id="audit" aria-label="Data audit"></div>
+  <p>Launch value: category peer mcap/TVL median shrunk to the global median, 90% split-conformal band.
+  Token odds: ridge logistic on category, chain, sibling-family and cohort token share plus relative TVL, age and momentum,
+  held out at Brier 0.155 / AUC 0.856. Traded protocols are peers only, never rows; validation and audit are below the board.</p>
 </section>
 
-<section class="quadrant" aria-label="Odds versus farm EV quadrant">
-  <div class="qhead">
-    <h2>Where the farm edge is</h2>
-    <p>Token odds (x) against farm EV per hour (y, log scale). Green dots clear both
-    farm gates: odds 40%+ and $25/hr+. Click a dot to open that protocol.</p>
-  </div>
-  <div id="chart"></div>
-</section>
 
 <section class="controls" aria-label="Filters">
   <label class="search">Search
@@ -123,6 +108,19 @@
 
   <aside class="detail" id="detail" aria-label="Protocol detail"></aside>
 </div>
+
+<section class="quadrant" aria-label="Odds versus farm EV quadrant">
+  <div class="qhead">
+    <h2>Where the farm edge is</h2>
+    <p>Token odds (x) against farm EV per hour (y, log scale). Green dots clear both
+    farm gates: odds 40%+ and $25/hr+. Click a dot to open that protocol.</p>
+  </div>
+  <div id="chart"></div>
+</section>
+<section class="method" aria-label="Held-out validation and audit">
+  <div class="validation" id="validation"></div>
+  <div class="audit" id="audit"></div>
+</section>
 
 <script src="data.js"></script>
 <script src="app.js"></script>
