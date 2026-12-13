@@ -9,36 +9,37 @@ function decodeRow(t, i) {
   // Derived fields mirror lib/model.ts.
   const tvl = t[4] * 10000, launch = t[9] * 10000, odds = t[10];
   const chains = t[3] ? t[3].split(',').map((c) => D.chainNames[Number(c)]) : [];
-  const peerCount = t[15], weight = peerCount / (peerCount + 8);
+  const cat = D.catStats[t[2]];
+  const peerCount = cat[3], weight = peerCount / (peerCount + 8);
   const weeks = tvl >= 5e8 ? 11 : tvl >= 1e8 ? 9 : 7;
   const hours = 2 + 0.75 * weeks;
   const wallets = Math.round(Math.min(60000, Math.max(800, 1500 * Math.sqrt(tvl / 1e7))));
   const gross = Math.round((odds / 100) * launch * 0.08 / wallets * 2 / 1.5);
-  const oppCost = Math.round(t[18] * 0.05 * weeks / 52);
-  const riskCharge = Math.round(t[18] * 0.015);
-  const verdict = ['skip', 'watch', 'farm'][t[16]];
-  const gated = t[22] === 1;
+  const oppCost = Math.round(t[14] * 0.05 * weeks / 52);
+  const riskCharge = Math.round(t[14] * 0.015);
+  const verdict = ['skip', 'watch', 'farm'][t[12]];
+  const gated = t[18] === 1;
   return {
     rank: i + 1, slug: t[0], name: t[1], category: D.categories[t[2]],
     chains, tvl, change: t[5], age: t[6], watch: t[7] === 1,
     implied: t[8] * 10000, launch, odds, base: t[11],
-    catN: t[12], catToken: t[13], peerMedian: t[14], peerCount,
+    catN: cat[0], catToken: cat[1], peerMedian: cat[2], peerCount,
     multiple: Math.min(0.5, Math.max(0.03,
-      weight * t[14] + (1 - weight) * D.globalMedian)),
+      weight * cat[2] + (1 - weight) * D.globalMedian)),
     momentum: t[5] === null ? 0.97
       : Math.min(1.35, Math.max(0.72, 1 + 0.45 * t[5] / 100)),
     maturity: t[6] === null ? 0.82 : 0.68 + 0.32 * Math.min(t[6], 730) / 730,
     breadth: 1 + 0.035 * Math.min(Math.max(chains.length - 1, 0), 6),
     low: t[8] * 10000 * D.validation.conformalLow,
     high: t[8] * 10000 * D.validation.conformalHigh,
-    verdict, evh: t[17], capital: t[18], gas: t[19],
+    verdict, evh: t[13], capital: t[14], gas: t[15],
     gross, oppCost, riskCharge, weeks, hours, wallets,
-    net: gross - t[19] - oppCost - riskCharge,
-    rankP10: t[20], rankP90: t[21], gated,
+    net: gross - t[15] - oppCost - riskCharge,
+    rankP10: t[16], rankP90: t[17], gated,
     tier: gated ? 'excluded' : verdict === 'farm' ? 'farm'
       : verdict === 'watch' ? 'watch' : 'low',
     why: gated ? 'excluded: parent token live'
-      : D.drivers[Math.abs(t[23]) - 1] + (t[23] > 0 ? ' raises' : ' lowers') + ' odds most',
+      : D.drivers[Math.abs(t[19]) - 1] + (t[19] > 0 ? ' raises' : ' lowers') + ' odds most',
   };
 }
 const ROWS = D.rows.map(decodeRow);
@@ -141,16 +142,18 @@ $('validation').innerHTML =
   + Math.round(V.medianApe * 100) + '%. By category (n, covered, median log error): '
   + V.byCategory.map((x) => esc(x[0]) + ' (' + x[1] + ', ' + x[2] + ', ' + x[3].toFixed(2) + ')').join(' · ')
   + '. <b>Odds held-out (stratified 10-fold, n=' + OV.n + '):</b> ridge logistic refit per fold, every '
-  + 'aggregate (category, chain, sibling-family, cohort token share) rebuilt from the training fold only: Brier <b>'
+  + 'aggregate (category, chain, sibling-family token share) rebuilt from the training fold only, '
+  + 'Platt-calibrated on inner grouped out-of-fold predictions inside each training fold: Brier <b>'
   + OV.brier.toFixed(3) + '</b> vs ' + OV.baseBrier.toFixed(3) + ' base rate, AUC <b>' + OV.auc.toFixed(3)
   + '</b>. Paired repeated CV (10 seeded repeats, identical folds) vs the v5.1 7-feature model: AUC '
   + D.comparison.auc6.toFixed(3) + ' vs ' + D.comparison.auc51.toFixed(3) + ', difference +'
   + D.comparison.diff.toFixed(3) + ' (paired bootstrap interval ' + D.comparison.diffLo.toFixed(3)
-  + ' to ' + D.comparison.diffHi.toFixed(3) + '); v8 features and lambda 80 were chosen on separate repeated CV. '
+  + ' to ' + D.comparison.diffHi.toFixed(3) + '); v9 drops the cohort-era and name-noise features v8 carried, '
+  + 'adds age-window flags, and was checked on repeated grouped folds. '
   + 'Leakage audit: mcap/gecko/symbol are the label, never a feature; snapshot-time features post-date launch '
   + 'for token-bearing protocols, so AUC discriminates recorded status, not a launch date. Rows with a '
   + 'token-bearing sibling are entity-gated, so family share cannot promote a parent-token-live protocol. '
-  + '<b>Strict stress tests (v8):</b> family-grouped 10-fold (slug-root groups never split, '
+  + '<b>Strict stress tests (v9):</b> family-grouped 10-fold (slug-root groups never split, '
   + 'no sibling trained on) AUC <b>' + D.strict.groupedAuc.toFixed(3) + '</b>, Brier '
   + D.strict.groupedBrier.toFixed(3) + ', ECE ' + D.strict.ece.toFixed(3)
   + ', calibration slope ' + D.strict.slope.toFixed(2)
@@ -296,8 +299,8 @@ function renderBoard() {
 function oddsParts(r) {
   return [
     ['Category base rate (' + r.catToken + ' of ' + r.catN + ' record a token, leave-one-out shrunk)', r.base + '%'],
-    ['Logistic features', 'category/chain/family/cohort share, relative TVL, age, momentum'],
-    ['Model', 'ridge logistic, lambda 80, held-out AUC ' + D.oddsValidation.auc.toFixed(3) + ', Brier ' + D.oddsValidation.brier.toFixed(3)],
+    ['Logistic features', 'category/chain/family share, relative TVL, age-window, momentum'],
+    ['Model', 'ridge logistic lambda 50, Platt-calibrated, held-out AUC ' + D.oddsValidation.auc.toFixed(3) + ', Brier ' + D.oddsValidation.brier.toFixed(3)],
     ['Estimated token odds (eventual launch, clamped 3% to 92%)', r.odds + '%'],
   ];
 }

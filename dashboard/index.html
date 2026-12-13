@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar v8: WF median x1.60 launch value, token odds Brier 0.155/AUC 0.860 held-out, family-grouped AUC 0.787, temporal AUC 0.620, 758 accounted, farm net $/hr</title>
+<title>Token Radar v9: WF median x1.60 launch value, Platt-calibrated token odds Brier 0.154/AUC 0.862 held-out, family-grouped AUC 0.789, temporal AUC 0.641, 758 accounted, farm net $/hr</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -11,24 +11,22 @@
   <div class="brand">
     <div class="mark" aria-hidden="true"><span></span></div>
     <div>
-      <h1>Token Radar v8</h1>
-      <p>WF median x1.60 launch value, token odds Brier 0.155 / AUC 0.860 held-out, 758 accounted: 173 pre-token ranked, 24 parent-token-live excluded, family-grouped AUC 0.787 and temporal-cohort AUC 0.620 stress tests, farm net $/hr on every row with pool sensitivity.</p>
+      <h1>Token Radar v9</h1>
+      <p>WF median x1.60 launch value, Platt-calibrated token odds Brier 0.154 / AUC 0.862 held-out, 758 accounted: 173 pre-token ranked, 24 parent-token-live excluded, family-grouped AUC 0.789 and temporal-cohort AUC 0.641 stress tests, farm net $/hr on every row with pool sensitivity.</p>
     </div>
   </div>
   <div class="headstats" id="headstats"></div>
 </header>
-
 <section class="method" aria-label="Valuation method">
   <div class="formula">
     <strong>Implied value</strong> = launch value &times; token odds
     <span class="formula-note">launch value = TVL &times; category multiple &times; momentum &times; maturity &times; chain breadth</span>
   </div>
   <p>Launch value: category peer mcap/TVL median shrunk to the global median, 90% split-conformal band.
-  Token odds: ridge logistic on category, chain, sibling-family and cohort token share plus relative TVL, age and momentum,
-  held out at Brier 0.155 / AUC 0.860. Traded protocols are peers only, never rows; validation and audit are below the board.</p>
+  Token odds: ridge logistic on category, chain and sibling-family token share plus relative TVL, age-window and momentum,
+  Platt-calibrated on inner grouped out-of-fold predictions, held out at Brier 0.154 / AUC 0.862.
+  Traded protocols are peers only, never rows; validation and audit are below the board.</p>
 </section>
-
-
 <section class="controls" aria-label="Filters">
   <label class="search">Search
     <input id="q" type="search" placeholder="Protocol, category or chain">
@@ -56,23 +54,12 @@
   </label>
   <label>Min TVL
     <select id="mintvl">
-      <option value="0">Any TVL</option>
-      <option value="25000000">$25M+</option>
-      <option value="50000000">$50M+</option>
-      <option value="100000000">$100M+</option>
-      <option value="250000000">$250M+</option>
+<option value="0">Any TVL</option><option value="25000000">$25M+</option><option value="50000000">$50M+</option><option value="100000000">$100M+</option><option value="250000000">$250M+</option>
     </select>
   </label>
   <label>Sort by
     <select id="sort">
-      <option value="rank">Implied value rank</option>
-      <option value="tvl">TVL</option>
-      <option value="growth">7-day growth</option>
-      <option value="age">Time with no token</option>
-      <option value="launch">Launch value</option>
-      <option value="odds">Token odds</option>
-      <option value="evh">Farm EV per hour</option>
-      <option value="multiple">Category multiple</option>
+<option value="rank">Implied value rank</option><option value="tvl">TVL</option><option value="growth">7-day growth</option><option value="age">Time with no token</option><option value="launch">Launch value</option><option value="odds">Token odds</option><option value="evh">Farm EV per hour</option><option value="multiple">Category multiple</option>
     </select>
   </label>
   <label class="check"><input id="growing" type="checkbox"> Growing TVL only</label>
@@ -80,7 +67,6 @@
   <button id="fullboard" type="button">Full board (197)</button>
   <button id="reset" type="button">Reset</button>
 </section>
-
 <div class="layout">
   <main class="boardwrap">
     <div class="boardhead">
@@ -105,10 +91,8 @@
     eligible wallets scaling with the square root of TVL, and the costs shown in each detail view.
     Farming always risks the capital you deposit.</p>
   </main>
-
   <aside class="detail" id="detail" aria-label="Protocol detail"></aside>
 </div>
-
 <section class="quadrant" aria-label="Odds versus farm EV quadrant">
   <div class="qhead">
     <h2>Where the farm edge is</h2>
@@ -121,7 +105,6 @@
   <div class="validation" id="validation"></div>
   <div class="audit" id="audit"></div>
 </section>
-
 <script src="data.js"></script>
 <script src="app.js"></script>
 </body>
