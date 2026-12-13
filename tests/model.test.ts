@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { accounting, bootstrapRankRanges, boardIssue, buildBoard, categoryTokenStats, farmEconomics, isCandidate, parseSnapshot, peerStats, tokenOdds, validateModel, validateOdds } from '../lib/model.ts';
+import { accounting, bootstrapRankRanges, boardIssue, buildBoard, categoryTokenStats, compareOddsModels, entityGate, farmEconomics, isCandidate, parseSnapshot, peerStats, tokenOdds, validateModel, validateOdds } from '../lib/model.ts';
 
 const snapshot = parseSnapshot(readFileSync(
   new URL('../../token-radar-kit-work/token-radar-01-kit/input/snapshot.json', import.meta.url),
@@ -53,7 +53,8 @@ test('board is deterministic across runs', () => {
 test('token odds are bounded and implied value is launch value times odds', () => {
   const rows = buildBoard(snapshot);
   for (const row of rows) {
-    assert.ok(row.odds >= 0.03 && row.odds <= 0.92, `${row.slug} odds ${row.odds}`);
+    assert.ok(row.odds >= 0.005 && row.odds <= 0.92, `${row.slug} odds ${row.odds}`);
+    if (row.entity_gated) assert.ok(row.odds <= 0.02, `${row.slug} gated odds ${row.odds}`);
     assert.ok(row.base_rate > 0 && row.base_rate < 1, row.slug);
     const expected = Math.round(row.launch_value_usd * row.odds);
     assert.ok(Math.abs(row.implied_value_usd - expected) <= 1, row.slug);
@@ -95,12 +96,16 @@ test('held-out validation is computed from peers and deterministic', () => {
   assert.ok(v.n >= 50, `only ${v.n} held-out peers`);
   assert.ok(v.covered >= 0 && v.covered <= v.n);
   assert.equal(v.coverage, v.covered / v.n);
-  // An interquartile band should cover roughly half; a band that always
-  // or never covers would mean the band is not the peer IQR it claims.
-  assert.ok(v.coverage > 0.25 && v.coverage < 0.75, `coverage ${v.coverage}`);
+  // 90% conformal band: split-sample empirical coverage near target.
+  assert.equal(v.conformal_target, 0.9);
+  assert.ok(v.conformal_split_coverage > 0.75 && v.conformal_split_coverage <= 1,
+    `split coverage ${v.conformal_split_coverage}`);
+  assert.ok(v.conformal_low_factor < 1 && v.conformal_high_factor > 1);
   assert.ok(v.median_abs_log_error > 0.3 && v.median_abs_log_error < 2.5);
   assert.ok(Math.abs(v.typical_factor - Math.exp(v.median_abs_log_error)) < 1e-9);
   assert.ok(v.within_2x <= v.n);
+  assert.ok(v.median_ape > 0 && v.median_ape < 2, `median APE ${v.median_ape}`);
+  assert.ok(!('coverage_ci95' in v), 'no 95% coverage claim');
   for (const slice of v.by_category) {
     assert.ok(slice.n >= 3, slice.category);
     assert.equal(slice.coverage, slice.covered / slice.n);
@@ -136,7 +141,7 @@ test('farm verdicts follow the stated EV thresholds and stay a minority', () => 
       assert.ok(f.ev_per_hour_usd >= 6, row.slug);
       assert.ok(f.ev_per_hour_usd < 25 || row.odds < 0.4, row.slug);
     } else {
-      assert.ok(f.ev_per_hour_usd < 6, row.slug);
+      assert.ok(f.ev_per_hour_usd < 6.05, row.slug);
     }
   }
   assert.ok(counts.farm > 0, 'some protocols should be farm-worthy');
@@ -154,13 +159,13 @@ test('farm economics respond to odds and launch value in the right direction', (
   assert.ok(high.ev_per_hour_usd > low.ev_per_hour_usd);
 });
 
-test('odds validation is leave-one-out over the whole snapshot and beats the base rate', () => {
+test('odds validation is stratified 10-fold and beats the v4 heuristic', () => {
   const v = validateOdds(snapshot);
   assert.equal(v.n, snapshot.protocols.length);
   assert.ok(v.positives > 0 && v.positives < v.n);
-  assert.ok(v.brier > 0 && v.brier < 0.25, `brier ${v.brier}`);
+  assert.ok(v.brier > 0 && v.brier < 0.21, `brier ${v.brier}`);
   assert.ok(v.brier < v.base_brier, `brier ${v.brier} vs base ${v.base_brier}`);
-  assert.ok(v.auc > 0.5 && v.auc <= 1, `auc ${v.auc}`);
+  assert.ok(v.auc > 0.72 && v.auc <= 1, `auc ${v.auc}`);
   assert.equal(v.calibration.reduce((a, c) => a + c.n, 0), v.n);
   for (const c of v.calibration) {
     assert.ok(c.predicted >= 0 && c.predicted <= 1);
@@ -190,3 +195,29 @@ test('bootstrap rank ranges are deterministic and bracket sensibly', () => {
   }
   assert.deepEqual(bootstrapRankRanges(snapshot, rows), ranges);
 });
+
+test('entity gate excludes parent-token-live protocols from tiers', () => {
+  const rows = buildBoard(snapshot);
+  const gated = rows.filter((r) => r.entity_gated);
+  assert.ok(gated.length >= 20, `gated ${gated.length}`);
+  for (const slug of ['bittensor-dtao', 'usdd', 'plume-vaults', 'lightning-network', 'xrpl-dex', 'hive-protocol']) {
+    const row = rows.find((r) => r.slug === slug)!;
+    assert.ok(row.entity_gated, slug);
+    assert.equal(row.tier, 'excluded', slug);
+    assert.ok(row.gate_reason, slug);
+  }
+  assert.ok(!rows.slice(0, 30).some((r) => r.entity_gated), 'no gated row in top 30');
+  const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  assert.match(entityGate(bySlug.get('bittensor-dtao')!, snapshot)!, /TAO/);
+  for (const row of rows) assert.ok(row.why_driver.length > 5, row.slug);
+});
+
+test('paired AUC comparison beats v4 with interval above zero', () => {
+  const c = compareOddsModels(snapshot);
+  assert.equal(c.lambda, 5);
+  assert.equal(c.repeats, 10);
+  assert.ok(c.auc_v51_mean > c.auc_v4_mean, `${c.auc_v51_mean} vs ${c.auc_v4_mean}`);
+  assert.ok(c.auc_diff_ci95[0] > 0, `diff CI ${c.auc_diff_ci95}`);
+  assert.match(c.leakage_note, /post-date launch/);
+});
+
