@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar v4: launch value x peer token odds, both held-out tested, 758 accounted, bootstrap rank ranges</title>
+<title>Token Radar v5.1: 173 pre-token protocols ranked by calibrated token odds x launch value, CV AUC 0.76, 90% conformal intervals</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -11,8 +11,8 @@
   <div class="brand">
     <div class="mark" aria-hidden="true"><span></span></div>
     <div>
-      <h1>Token Radar v4</h1>
-      <p>Launch value x peer token odds, both held-out tested. Every one of 758 protocols accounted for, bootstrap rank ranges on every row.</p>
+      <h1>Token Radar v5.1</h1>
+      <p>173 pre-token protocols ranked by calibrated token odds x launch value (CV AUC 0.76, Brier 0.197 vs 0.248 baseline, 90% conformal intervals, 24 parent-token-live excluded).</p>
     </div>
   </div>
   <div class="headstats" id="headstats"></div>
@@ -25,9 +25,10 @@
   </div>
   <p>Launch value is what a token would be worth if it launched on today's record: the category
   multiple is the median market-cap-to-TVL of token-bearing peers in the same category, shrunk toward the
-  global peer median when a category has few traded peers, and the band is the peer interquartile range.
-  Token odds start from the category's token-bearing share in this snapshot, shrunk toward the snapshot-wide
-  share, then adjust in log-odds for size, age, chain breadth and momentum. Every row shows launch value,
+  global peer median when a category has few traded peers, and the band is a 90% split-conformal interval on log value.
+  Token odds are a ridge logistic regression trained on recorded token status: leave-one-out category
+  base rate, log TVL, age, chain count and momentum, validated by stratified 10-fold cross-validation
+  (AUC 0.763, Brier 0.197). Every row shows launch value,
   odds, and their product separately. Traded protocols are peers only, never rows. Watchlist is the $50M
   floor with no token recorded; early protocols below it are ranked beside it.</p>
   <div class="validation" id="validation" aria-label="Held-out validation"></div>
@@ -60,12 +61,12 @@
       <option value="early">Early radar (below floor)</option>
     </select>
   </label>
-  <label>Farm verdict
+  <label>Farm priority
     <select id="verdict">
-      <option value="">Farm + watch + skip</option>
-      <option value="farm">Farm only</option>
-      <option value="watch">Watch only</option>
-      <option value="skip">Skip only</option>
+      <option value="">All priorities</option>
+      <option value="farm">Farm first</option>
+      <option value="watch">Watch</option>
+      <option value="skip">Low priority</option>
     </select>
   </label>
   <label>Min TVL
@@ -108,7 +109,7 @@
             <th>#</th><th>Protocol</th>
             <th class="num">TVL / 7d</th><th class="num">Age</th>
             <th class="num">Token odds</th><th class="num">Launch value</th>
-            <th class="num">Implied value</th><th>Farm verdict</th>
+            <th class="num">Implied value</th><th>Farm priority</th>
           </tr>
         </thead>
         <tbody id="rows"></tbody>

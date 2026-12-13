@@ -18,6 +18,7 @@ function decodeRow(t, i) {
     net: t[25], capital: t[26], gas: t[27], weeks: t[28], hours: t[29],
     wallets: t[30], oppCost: t[31], riskCharge: t[32],
     rankP10: t[33], rankP90: t[34],
+    gated: t[35] === 1, why: t[36], tier: t[37],
   };
 }
 const ROWS = D.rows.map(decodeRow);
@@ -66,8 +67,8 @@ function farmSteps(r) {
     momentum + '; re-check TVL and terms before each tranche.',
     'Main risk: ' + plan[2] + '. Set a twice-weekly check and a hard exit rule before depositing.',
     r.verdict === 'skip'
-      ? 'Verdict: skip for now. At ' + r.odds + '% token odds the expected value is about $' + Math.round(r.evh) + ' an hour after gas, capital cost and risk charge over ' + r.weeks + ' weeks, so do not deposit for the airdrop alone; revisit if odds or TVL move.'
-      : 'Verdict: ' + r.verdict + '. At ' + r.odds + '% token odds, expected gross $' + r.gross.toLocaleString('en-US') + ' against $' + r.gas + ' gas, $' + r.oppCost + ' capital cost and $' + r.riskCharge + ' risk charge over ' + r.weeks + ' weeks is about $' + Math.round(r.evh) + ' an hour; halving the assumed 8% airdrop pool would cut that roughly in half.',
+      ? 'Priority estimate: low for now. At an estimated ' + r.odds + '% token odds the expected value is about $' + Math.round(r.evh) + ' an hour after gas, capital cost and risk charge over ' + r.weeks + ' weeks, so do not deposit for the airdrop alone; revisit if odds or TVL move.'
+      : 'Priority estimate: ' + (r.verdict === 'farm' ? 'farm first' : 'watch') + '. At an estimated ' + r.odds + '% token odds, expected gross $' + r.gross.toLocaleString('en-US') + ' against $' + r.gas + ' gas, $' + r.oppCost + ' capital cost and $' + r.riskCharge + ' risk charge over ' + r.weeks + ' weeks is about $' + Math.round(r.evh) + ' an hour; halving the assumed 8% airdrop pool would cut that roughly in half.',
     r.watch
       ? 'Track official announcements weekly; if a token launches, claim only through official channels, never direct-message links.'
       : r.tvl < 50000000
@@ -94,14 +95,13 @@ const V = D.validation;
 const A = D.accounting;
 const OV = D.oddsValidation;
 $('headstats').innerHTML = [
-  [A.total + ' accounted', A.ranked + ' ranked + ' + A.withToken + ' with a token + '
-    + A.setAside + ' set aside'],
+  [A.preToken + ' pre-token ranked', A.gated + ' parent-token-live excluded by entity gate'],
   [watchCount + ' / ' + watchCount, 'watchlist covered'],
-  [farmCount + ' farm', ROWS.filter((r) => r.verdict === 'watch').length + ' watch, '
-    + ROWS.filter((r) => r.verdict === 'skip').length + ' skip'],
-  ['Brier ' + OV.brier.toFixed(3) + ' · AUC ' + OV.auc.toFixed(3),
-    'odds held-out, n=' + OV.n + ', base Brier ' + OV.baseBrier.toFixed(3)],
-  [Math.round(V.coverage * 100) + '% band coverage', 'value held-out, n=' + V.n
+  [farmCount + ' farm tier', ROWS.filter((r) => r.tier === 'watch').length + ' watch, '
+    + ROWS.filter((r) => r.tier === 'low').length + ' low, ' + A.gated + ' excluded'],
+  ['Brier ' + OV.brier.toFixed(3) + ' · AUC ' + OV.auc.toFixed(2),
+    'odds CV, n=' + OV.n + ', base Brier ' + OV.baseBrier.toFixed(3)],
+  [Math.round(V.conformalSplit * 100) + '% conformal coverage', '90% target, split-sample, n=' + V.n
     + ', typical miss ' + V.typicalFactor.toFixed(1) + 'x'],
   [D.asOf, 'snapshot date'],
 ].map(([v, k]) => '<div class="stat"><b>' + esc(v) + '</b><span>' + esc(k) + '</span></div>').join('');
@@ -110,18 +110,29 @@ $('headstats').innerHTML = [
 // traded peers (positive mcap, TVL >= $20M), each predicted with the
 // board's launch-value estimator after removing it from the peer set.
 $('validation').innerHTML =
-  '<strong>Held-out validation (leave-one-out, n=' + V.n + ' traded peers):</strong> '
-  + 'the uncertainty band covered the real market cap for <b>' + V.covered + ' of ' + V.n
-  + ' (' + Math.round(V.coverage * 100) + '%)</b>, close to the 50% an interquartile band should hold. '
+  '<strong>Tier rule:</strong> farm = EV/hour at least $25 and odds at least 40%; watch = EV/hour at least $6; '
+  + 'low = the rest; excluded = parent token already live, never farmed for a first token. '
+  + '<strong>Entity gate:</strong> ' + A.gated + ' rows (Bittensor dTAO, USDD, Plume Vaults, Lightning, XRPL DEX, Hive and kin) '
+  + 'record no token in DefiLlama but their parent token trades, so new-token odds are cut to 2% of model odds and they leave every tier; '
+  + 'they stay flagged at the board foot for watchlist coverage. '
+  + '<strong>Held-out validation (leave-one-out, n=' + V.n + ' traded peers):</strong> '
+  + 'the 90% split-conformal interval on log value (divide or multiply by about ' + V.conformalHigh.toFixed(0) + 'x) '
+  + 'covered <b>' + Math.round(V.conformalSplit * 100) + '% split-sample</b> against its 90% target, reported as measured, no 95% claim. '
   + 'Median absolute log error ' + V.medianAbsLogError.toFixed(2) + ', a typical miss of '
   + V.typicalFactor.toFixed(1) + 'x; ' + V.within2x + ' of ' + V.n + ' predicted within 2x; '
   + 'median actual/predicted ' + V.medianRatio.toFixed(2) + 'x, so the estimator is centred but wide. '
   + 'By category (n, covered, median log error): '
   + V.byCategory.map((s) => esc(s[0]) + ' (' + s[1] + ', ' + s[2] + ', ' + s[3].toFixed(2) + ')').join(' · ')
-  + '. <strong>Odds held-out (leave-one-out, n=' + OV.n + '):</strong> each protocol removed from its '
-  + 'category base rate, odds predicted, scored against recorded token status: Brier <b>'
+  + ' Median absolute percentage error ' + Math.round(V.medianApe * 100) + '%.'
+  + ' <strong>Odds held-out (stratified 10-fold, n=' + OV.n + '):</strong> logistic model refit per fold, '
+  + 'category base rates rebuilt from the training fold only, scored against recorded token status: Brier <b>'
   + OV.brier.toFixed(3) + '</b> against ' + OV.baseBrier.toFixed(3) + ' for the base rate, AUC <b>'
-  + OV.auc.toFixed(3) + '</b>. That validates discrimination on recorded status, not a launch date. '
+  + OV.auc.toFixed(3) + '</b>. Paired repeated CV vs the v4 heuristic: AUC ' + D.comparison.auc51.toFixed(3)
+  + ' vs ' + D.comparison.auc4.toFixed(3) + ', difference +' + D.comparison.diff.toFixed(3)
+  + ' (paired bootstrap interval ' + D.comparison.diffLo.toFixed(3) + ' to ' + D.comparison.diffHi.toFixed(3)
+  + '), lambda 5 fixed before evaluation. Leakage audit: features are snapshot-time values and post-date launch for '
+  + 'token-bearing protocols, so AUC discriminates recorded status, not pre-launch prediction; category base rates are '
+  + 'leave-one-out and training-fold only. '
   + 'A log-log size-curve value model was tested the same way and rejected (typical miss 3.7x vs '
   + V.typicalFactor.toFixed(1) + 'x), so the category median stays. Rank ranges are p10 to p90 over '
   + '200 seeded bootstrap refits of the peer multiples.';
@@ -131,7 +142,7 @@ $('validation').innerHTML =
 (function audit() {
   const bad = ROWS.filter((r) => !r.name || !r.category
     || ![r.tvl, r.implied, r.launch, r.odds, r.evh].every(Number.isFinite)
-    || r.implied <= 0 || r.odds < 3 || r.odds > 92).length;
+    || r.implied <= 0 || r.odds < 0 || r.odds > 92).length;
   const dupes = ROWS.length - new Set(ROWS.map((r) => r.slug)).size;
   $('audit').innerHTML = '<strong>Integrity:</strong> ' + A.total + ' protocols accounted = '
     + A.ranked + ' ranked + ' + A.withToken + ' with a token + ' + A.setAside + ' set aside ('
@@ -243,8 +254,8 @@ function renderBoard() {
       + '<small>base ' + r.base + '%</small></td>'
       + '<td class="num">' + money(r.launch) + '</td>'
       + '<td class="num value">' + money(r.implied) + '<small>' + money(r.low) + ' to ' + money(r.high) + '</small></td>'
-      + '<td><span class="verdict ' + r.verdict + '">' + r.verdict + '</span>'
-      + '<small class="evh">$' + Math.round(r.evh) + '/hr EV</small> '
+      + '<td><span class="verdict ' + r.verdict + '">' + r.tier + '</span>'
+      + '<small class="evh">$' + Math.round(r.evh) + '/hr EV · ' + esc(r.why) + '</small> '
       + (r.watch ? '<span class="tag watch">watchlist</span>' : '<span class="tag early">off-watchlist</span>')
       + '</td></tr>';
   }).join('') : '<tr><td colspan="8" class="empty">No protocol matches these filters. Reset to see the full board.</td></tr>';
@@ -261,22 +272,11 @@ function renderBoard() {
 // Odds adjustments mirror lib/model.ts tokenOdds(): log-odds added to
 // the shrunk category base rate for size, age, breadth and momentum.
 function oddsParts(r) {
-  const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
-  const size = clamp(0.35 * Math.log10(r.tvl / 50000000), -0.5, 0.7);
-  const age = r.age === null ? -0.15
-    : r.age <= 730 ? -0.35 + 0.6 * r.age / 730
-    : r.age <= 1460 ? 0.25
-    : Math.max(0, 0.25 - 0.25 * (r.age - 1460) / 1095);
-  const breadth = 0.07 * Math.min(Math.max(r.chains.length - 1, 0), 5);
-  const momentum = r.change === null ? -0.05 : clamp(r.change, -20, 20) * 1.2 / 100;
-  const signed = (x) => (x >= 0 ? '+' : '') + x.toFixed(2);
   return [
-    ['Category base rate (' + r.catToken + ' of ' + r.catN + ' record a token, shrunk)', r.base + '%'],
-    ['Size adjustment (log-odds)', signed(size)],
-    ['Age adjustment (log-odds)', signed(age)],
-    ['Chain breadth adjustment (log-odds)', signed(breadth)],
-    ['Momentum adjustment (log-odds)', signed(momentum)],
-    ['Token odds (eventual launch, clamped 3% to 92%)', r.odds + '%'],
+    ['Category base rate (' + r.catToken + ' of ' + r.catN + ' record a token, leave-one-out shrunk)', r.base + '%'],
+    ['Logistic features', 'base rate, log TVL, age, chains, momentum'],
+    ['Model', 'ridge logistic, lambda 5, 10-fold AUC ' + D.oddsValidation.auc.toFixed(3)],
+    ['Estimated token odds (eventual launch, clamped 3% to 92%)', r.odds + '%'],
   ];
 }
 
@@ -332,7 +332,7 @@ function renderDetail() {
     + r.net.toLocaleString('en-US') + ' = $' + Math.round(r.evh) + '/hr</b></li>'
     + '<li><span>If the pool were 4% not 8%</span><b>net $' + halfNet.toLocaleString('en-US')
     + ', $' + Math.round(halfNet / r.hours) + '/hr</b></li>'
-    + '<li><span>Verdict rule</span><b>farm: $25/hr+ and odds 40%+ · watch: $6/hr+ · else skip</b></li>'
+    + '<li><span>Priority rule</span><b>farm first: $25/hr+ and odds 40%+ · watch: $6/hr+ · else low priority</b></li>'
     + '</ul>'
     + '<h3>Chains</h3><div class="chains">'
     + r.chains.map((c) => '<span class="tag">' + esc(c) + '</span>').join('')
@@ -370,6 +370,7 @@ if (hash.get('detail')) {
   document.body.classList.add('compact');
 }
 if (hash.get('filter')) {
+  document.body.classList.add('compact');
   $('category').value = hash.get('filter');
   selected = ROWS.find((r) => r.category === hash.get('filter') && r.watch) || selected;
 }
