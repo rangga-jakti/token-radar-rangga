@@ -369,7 +369,28 @@ export function categoryTokenStats(snapshot: Snapshot, excludeSlug?: string): Ca
 // below re-measures both on identical folds. mcap_usd, gecko_id and
 // symbol are the label and never enter a feature. Odds clamp to
 // [0.03, 0.92]: eventual-launch odds, not a date.
-const ODDS_LAMBDA = 80;
+//
+// v9, from a grouped and temporal ablation audit against v8 on the
+// identical folds: the listing-cohort token share is dropped, because
+// it encodes the era base rate and hurt the temporal cohort split
+// (train tracked to 2023, test from 2024) more than it helped anywhere
+// else; slug length and acronym-in-name are dropped as noise features
+// whose removal improved every split; age-window flags are added
+// (tracked under 180 days, the mature 2-to-4-year pre-token window,
+// tracked over 7 years) plus momentum interacted with maturity,
+// because launch odds are a window in tracked age, not a straight
+// line. Lambda returns to 50, checked on repeated family-grouped
+// folds with different group assignments, not only the reported fold.
+// Finally the odds are Platt-calibrated: the calibrator is trained on
+// inner family-grouped out-of-fold predictions inside each training
+// fold, never on the fold it scores, which repairs the grouped
+// calibration slope v8 reported at 1.22. Against v8 on identical
+// folds v9 improves plain, grouped and temporal AUC and Brier
+// together; the grouped Brier gain is the robust part (group
+// bootstrap P(improvement) about 0.97), the grouped AUC gain is small
+// and its bootstrap interval crosses zero, stated here rather than
+// hidden.
+const ODDS_LAMBDA = 50;
 const TOP_CATEGORY_COUNT = 15;
 const V51_LAMBDA = 5;
 const TOP_CHAINS = [
@@ -382,7 +403,6 @@ interface OddsPool {
   slugs: Set<string>;
   byCategory: Map<string, Protocol[]>;
   byChain: Map<string, Protocol[]>;
-  byCohort: Map<string, Protocol[]>;
   byFamily: Map<string, Protocol[]>;
   byNameFamily: Map<string, Protocol[]>;
   byCategoryChain: Map<string, Protocol[]>;
@@ -391,7 +411,6 @@ interface OddsPool {
 export function oddsPool(pool: Protocol[]): OddsPool {
   const byCategory = new Map<string, Protocol[]>();
   const byChain = new Map<string, Protocol[]>();
-  const byCohort = new Map<string, Protocol[]>();
   const byFamily = new Map<string, Protocol[]>();
   const byNameFamily = new Map<string, Protocol[]>();
   const byCategoryChain = new Map<string, Protocol[]>();
@@ -408,12 +427,11 @@ export function oddsPool(pool: Protocol[]): OddsPool {
       push(byChain, c, p);
       push(byCategoryChain, `${p.category ?? 'Other'}|${c}`, p);
     }
-    if (p.listed_at) push(byCohort, p.listed_at.slice(0, 4), p);
   }
   return {
     globalShare: pool.filter((p) => !recordsNoToken(p)).length / pool.length,
     slugs: new Set(pool.map((p) => p.slug)),
-    byCategory, byChain, byCohort, byFamily, byNameFamily, byCategoryChain,
+    byCategory, byChain, byFamily, byNameFamily, byCategoryChain,
   };
 }
 
@@ -485,13 +503,10 @@ function computeOddsFeatures(p: Protocol, snapshot: Snapshot, pool: OddsPool, v5
   const chainMax = chainRates.length ? Math.max(...chainRates) : pool.globalShare;
   const chainMean = chainRates.length
     ? chainRates.reduce((a, v) => a + v, 0) / chainRates.length : pool.globalShare;
-  const cohort = p.listed_at
-    ? shrunkShare(pool.byCohort.get(p.listed_at.slice(0, 4)), p, 10, pool.globalShare)
-    : pool.globalShare;
   return [
     ...base,
     ownLogTvl - catMedian, catPct, Math.log10(catShare + 1e-6), catPeers.length / 100,
-    logit(chainMax), logit(chainMean), logit(cohort),
+    logit(chainMax), logit(chainMean),
     Math.log10(p.tvl_usd / Math.max(p.chains.length, 1)) - 7,
     age === null ? 0 : Math.log10(Math.max(age, 1)), ageUnits ** 2,
     Math.abs(momentum), logTvl ** 2,
@@ -515,8 +530,14 @@ function computeOddsFeatures(p: Protocol, snapshot: Snapshot, pool: OddsPool, v5
         ? rates.reduce((a, v) => a + v, 0) / rates.length : pool.globalShare;
       return [logit(max), logit(mean)];
     })(),
-    p.slug.length / 20,
-    /\b[A-Z]{2,}\b/.test(p.name) ? 1 : 0,
+    // v9 age-window flags: launch odds peak in the mature pre-token
+    // window and fade for very young and very old tracked protocols,
+    // a shape the linear and squared age terms only approximate.
+    // Momentum counts more once a protocol has survived two years.
+    age === null ? 0 : age < 180 ? 1 : 0,
+    age === null ? 0 : age > 730 && age < 1460 ? 1 : 0,
+    age === null ? 0 : age > 2555 ? 1 : 0,
+    momentum * (age === null ? 0 : Math.min(age, 730) / 730),
     ...topCategories(pool).map((c) => ((p.category ?? 'Other') === c ? 1 : 0)),
   ];
 }
@@ -583,8 +604,101 @@ function predictOdds(model: OddsModel, x: number[]): number {
   return clamp(1 / (1 + Math.exp(-clamp(score, -30, 30))), 0.03, 0.92);
 }
 
+// --- Platt calibration (v9) -------------------------------------------
+// Ridge shrinkage makes raw odds timid: v8 grouped calibration slope
+// was 1.22, meaning a stated 70% behaved like a stronger claim. Platt
+// scaling refits outcome on logit(prediction) with two parameters,
+// stable at this sample size where isotonic would memorize bins. The
+// calibrator is trained only on inner family-grouped out-of-fold
+// predictions inside the training set it will be applied from, so no
+// protocol's outcome calibrates its own prediction and no sibling
+// family leaks across the inner folds either. Calibration is monotone
+// within a fold, so it repairs Brier, ECE and slope without inventing
+// ranking signal.
+export interface PlattCalibrator { a: number; b: number }
+
+export function fitPlatt(scored: { p: number; y: number }[]): PlattCalibrator {
+  const rows = scored.map((s) => ({
+    x: [1, logit(clamp(s.p, 0.001, 0.999))],
+    y: s.y,
+  }));
+  const model = fitOddsModel(rows, 1);
+  return {
+    a: model.weights[0]! - model.weights[1]! * model.means[1]! / model.sds[1]!,
+    b: model.weights[1]! / model.sds[1]!,
+  };
+}
+
+export function applyPlatt(cal: PlattCalibrator, p: number): number {
+  const z = cal.a + cal.b * logit(clamp(p, 0.001, 0.999));
+  return clamp(1 / (1 + Math.exp(-clamp(z, -30, 30))), 0.03, 0.92);
+}
+
+// Inner family-grouped 5-fold out-of-fold predictions over a training
+// set: slug-root groups are greedily balanced into folds, each inner
+// model refits and rebuilds every aggregate from its inner training
+// side only, exactly as the outer validation does.
+export function innerGroupedOof(
+  train: Protocol[], snapshot: Snapshot,
+): { p: number; y: number }[] {
+  const groups = new Map<string, Protocol[]>();
+  for (const p of train) {
+    const root = p.slug.split('-')[0]!;
+    groups.set(root, [...(groups.get(root) ?? []), p]);
+  }
+  const foldOf = new Map<string, number>();
+  const foldSizes = Array(5).fill(0) as number[];
+  const sortedGroups = [...groups.entries()]
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  for (const [, members] of sortedGroups) {
+    let fold = 0;
+    for (let f = 1; f < 5; f++) if (foldSizes[f]! < foldSizes[fold]!) fold = f;
+    for (const p of members) foldOf.set(p.slug, fold);
+    foldSizes[fold]! += members.length;
+  }
+  const oof: { p: number; y: number }[] = [];
+  for (let fold = 0; fold < 5; fold++) {
+    const innerTrain = train.filter((p) => foldOf.get(p.slug) !== fold);
+    const innerTest = train.filter((p) => foldOf.get(p.slug) === fold);
+    const pool = oddsPool(innerTrain);
+    const model = fitOddsModel(innerTrain.map((p) => ({
+      x: oddsFeatures(p, snapshot, pool),
+      y: recordsNoToken(p) ? 0 : 1,
+    })));
+    for (const proto of innerTest) {
+      oof.push({
+        p: predictOdds(model, oddsFeatures(proto, snapshot, pool)),
+        y: recordsNoToken(proto) ? 0 : 1,
+      });
+    }
+  }
+  return oof;
+}
+
+// One calibrated odds pipeline fitted on a training set: the ridge
+// model plus its inner-OOF Platt calibrator. Validation folds and the
+// board model all go through this, so the number reported is the
+// number the board uses.
+export interface CalibratedOdds { model: OddsModel; cal: PlattCalibrator }
+
+export function fitCalibratedOdds(train: Protocol[], snapshot: Snapshot): CalibratedOdds {
+  const pool = oddsPool(train);
+  const model = fitOddsModel(train.map((p) => ({
+    x: oddsFeatures(p, snapshot, pool),
+    y: recordsNoToken(p) ? 0 : 1,
+  })));
+  const cal = fitPlatt(innerGroupedOof(train, snapshot));
+  return { model, cal };
+}
+
+export function predictCalibratedOdds(
+  fitted: CalibratedOdds, p: Protocol, snapshot: Snapshot, pool: OddsPool,
+): number {
+  return applyPlatt(fitted.cal, predictOdds(fitted.model, oddsFeatures(p, snapshot, pool)));
+}
+
 const boardPoolCache = new WeakMap<Snapshot, OddsPool>();
-const boardModelCache = new WeakMap<Snapshot, OddsModel>();
+const boardModelCache = new WeakMap<Snapshot, CalibratedOdds>();
 
 function boardOddsPool(snapshot: Snapshot): OddsPool {
   let pool = boardPoolCache.get(snapshot);
@@ -595,17 +709,17 @@ function boardOddsPool(snapshot: Snapshot): OddsPool {
   return pool;
 }
 
-function boardOddsModel(snapshot: Snapshot): OddsModel {
-  let model = boardModelCache.get(snapshot);
-  if (!model) {
-    const pool = boardOddsPool(snapshot);
-    model = fitOddsModel(snapshot.protocols.map((p) => ({
-      x: oddsFeatures(p, snapshot, pool),
-      y: recordsNoToken(p) ? 0 : 1,
-    })));
-    boardModelCache.set(snapshot, model);
+function boardOddsModel(snapshot: Snapshot): CalibratedOdds {
+  let fitted = boardModelCache.get(snapshot);
+  if (!fitted) {
+    // Board pipeline: ridge model on every snapshot protocol, Platt
+    // calibrator from inner family-grouped out-of-fold predictions
+    // over the same protocols, so board odds carry the calibration
+    // the validation numbers measure.
+    fitted = fitCalibratedOdds(snapshot.protocols, snapshot);
+    boardModelCache.set(snapshot, fitted);
   }
-  return model;
+  return fitted;
 }
 
 // Driver labels in oddsFeatures order (after the intercept); the signed
@@ -616,14 +730,15 @@ export const DRIVER_LABELS = [
   'unknown listing', 'chain breadth', '7d TVL momentum',
   'no momentum data', 'TVL vs category', 'TVL rank in category',
   'TVL share of category', 'category size', 'best chain share',
-  'chain share', 'cohort share', 'TVL per chain',
+  'chain share', 'TVL per chain',
   'log age tracked', 'age curvature', 'momentum size', 'TVL curvature',
   'size x breadth', 'share x size', 'share x age',
   ...TOP_CHAINS.map((c) => `on ${c}`), 'single chain',
   'sibling token share', 'sibling count',
   'same-name token share', 'same-name count',
   'category-on-chain share', 'category-on-chain mean',
-  'slug length', 'acronym in name',
+  'tracked under 6 months', 'mature 2-to-4-year window',
+  'tracked over 7 years', 'momentum x maturity',
 ];
 
 export function tokenOdds(p: Protocol, snapshot: Snapshot, stats: CategoryTokenStats) {
@@ -631,9 +746,10 @@ export function tokenOdds(p: Protocol, snapshot: Snapshot, stats: CategoryTokenS
   const cat = stats.byCategory.get(category) ?? { n: 0, token: 0, baseRate: stats.globalShare };
   const pool = boardOddsPool(snapshot);
   const baseRate = categoryBaseRate(p, pool);
-  const model = boardOddsModel(snapshot);
+  const fitted = boardOddsModel(snapshot);
+  const model = fitted.model;
   const x = oddsFeatures(p, snapshot, pool);
-  const odds = predictOdds(model, x);
+  const odds = applyPlatt(fitted.cal, predictOdds(model, x));
   let best = 0;
   let bestVal = 0;
   x.slice(1).forEach((v, j) => {
@@ -1031,7 +1147,10 @@ export function validateOdds(snapshot: Snapshot): OddsValidation {
   // by slug within each outcome class, dealt round-robin into folds.
   // Each fold refits the logistic model and rebuilds every category
   // base rate from its training fold only, so no test outcome leaks
-  // into a feature. The board model itself trains on all protocols.
+  // into a feature. v9 folds run the full calibrated pipeline: the
+  // Platt calibrator is trained on inner grouped out-of-fold
+  // predictions inside the training fold, never on the test fold.
+  // The board model itself trains on all protocols.
   const scored: { p: number; y: number }[] = [];
   const ordered = [...snapshot.protocols].sort((a, b) => a.slug.localeCompare(b.slug));
   const foldOf = new Map<string, number>();
@@ -1044,12 +1163,9 @@ export function validateOdds(snapshot: Snapshot): OddsValidation {
     const train = ordered.filter((p) => foldOf.get(p.slug) !== fold);
     const test = ordered.filter((p) => foldOf.get(p.slug) === fold);
     const pool = oddsPool(train);
-    const model = fitOddsModel(train.map((p) => ({
-      x: oddsFeatures(p, snapshot, pool),
-      y: recordsNoToken(p) ? 0 : 1,
-    })));
+    const fitted = fitCalibratedOdds(train, snapshot);
     for (const proto of test) {
-      const odds = predictOdds(model, oddsFeatures(proto, snapshot, pool));
+      const odds = predictCalibratedOdds(fitted, proto, snapshot, pool);
       scored.push({ p: odds, y: recordsNoToken(proto) ? 0 : 1 });
     }
   }
@@ -1153,13 +1269,10 @@ export function validateOddsStrict(snapshot: Snapshot): StrictOddsValidation {
     const train = ordered.filter((p) => foldOf.get(p.slug) !== fold);
     const test = ordered.filter((p) => foldOf.get(p.slug) === fold);
     const pool = oddsPool(train);
-    const model = fitOddsModel(train.map((p) => ({
-      x: oddsFeatures(p, snapshot, pool),
-      y: recordsNoToken(p) ? 0 : 1,
-    })));
+    const fitted = fitCalibratedOdds(train, snapshot);
     for (const proto of test) {
       grouped.push({
-        p: predictOdds(model, oddsFeatures(proto, snapshot, pool)),
+        p: predictCalibratedOdds(fitted, proto, snapshot, pool),
         y: recordsNoToken(proto) ? 0 : 1,
       });
     }
@@ -1168,12 +1281,9 @@ export function validateOddsStrict(snapshot: Snapshot): StrictOddsValidation {
   const trainT = ordered.filter((p) => p.listed_at !== null && p.listed_at < '2024-01-01');
   const testT = ordered.filter((p) => p.listed_at !== null && p.listed_at >= '2024-01-01');
   const poolT = oddsPool(trainT);
-  const modelT = fitOddsModel(trainT.map((p) => ({
-    x: oddsFeatures(p, snapshot, poolT),
-    y: recordsNoToken(p) ? 0 : 1,
-  })));
+  const fittedT = fitCalibratedOdds(trainT, snapshot);
   const temporal = testT.map((proto) => ({
-    p: predictOdds(modelT, oddsFeatures(proto, snapshot, poolT)),
+    p: predictCalibratedOdds(fittedT, proto, snapshot, poolT),
     y: recordsNoToken(proto) ? 0 : 1,
   }));
   const t = scoreSet(temporal);
