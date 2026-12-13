@@ -1,4 +1,4 @@
-# Token Radar v6: WF median x1.60 launch value, token odds Brier 0.155/AUC 0.856 held-out, 758 accounted, farm net $/hr with bootstrap rank ranges
+# Token Radar v7: WF median x1.60 launch value, token odds Brier 0.155/AUC 0.856 held-out, family-grouped AUC 0.778 stress test, 758 accounted, farm net $/hr with bootstrap rank ranges and pool sensitivity
 
 [![make.fun Token Radar](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/rangga-jakti/token-radar-rangga/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
@@ -29,8 +29,7 @@ Two stages, shown separately on every row:
   leave-one-out log residuals of the same estimator.
   Token-bearing protocols are the peer set only, never board rows.
 - Token odds are a ridge logistic regression (lambda 20, standardized
-  features, IRLS) trained on recorded token status. Beyond the v5.1
-  set (category base rate, log TVL, age, chains, momentum) v6 reads
+  features, IRLS) trained on recorded token status. Beyond the v5.1 set (category base rate, log TVL, age, chains, momentum) v6 reads
   peer context from the snapshot alone: TVL relative to its category
   (median gap, percentile, share), shrunk token-bearing share of its
   chains and of its category on each chain, top-chain flags, listing
@@ -92,6 +91,20 @@ estimate. Leakage audit, stated plainly: features are snapshot-time
 values and post-date launch for token-bearing protocols, so this AUC
 discriminates recorded token status in one snapshot, not pre-launch
 prediction. No protocol's own outcome enters its own feature.
+
+Strict stress tests (v7): family-grouped 10-fold cross-validation
+(slug-root groups never split across folds, 615 groups, so no sibling
+of a held-out protocol was trained on) gives AUC 0.778, Brier 0.196,
+expected calibration error 0.063 and calibration slope 0.96. That
+grouped figure is the honest new-family estimate; the plain 0.856
+lets sibling products sit on both sides of a fold. A temporal cohort
+split (train first tracked in 2023 or earlier, n=172; test first
+tracked in 2024 or later, n=473) gives AUC 0.556, weak under cohort
+shift because pre-2024 tracked protocols are mostly token-bearing.
+Both are printed on the dashboard and in `board.json`, not hidden.
+Farm pool sensitivity: at a 4% airdrop pool the tiers are 0 farm /
+8 watch, at the assumed 8% they are 5 farm / 23 watch, at 12% they
+are 10 farm / 33 watch, recomputed row by row.
 
 Accounting: 758 = 173 pre-token ranked + 24 entity-gated + 416 with
 a token (the peer set) + 145 set aside by the candidate filter, with

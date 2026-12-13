@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { accounting, bootstrapRankRanges, buildBoard, boardIssue, compareOddsModels, FARM_ASSUMPTIONS, parseSnapshot, peerStats, validateModel, validateOdds, walkForwardValue, DRIVER_LABELS } from './lib/model.ts';
+import { accounting, bootstrapRankRanges, buildBoard, boardIssue, compareOddsModels, FARM_ASSUMPTIONS, parseSnapshot, peerStats, validateModel, validateOdds, validateOddsStrict, farmSensitivity, walkForwardValue, DRIVER_LABELS } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -35,6 +35,7 @@ if (issue !== null) throw new Error(`board refused: ${issue}`);
 const peers = peerStats(snapshot);
 const validation = validateModel(snapshot);
 const oddsValidation = validateOdds(snapshot);
+const strictOdds = validateOddsStrict(snapshot);
 const accounted = accounting(snapshot, rows);
 const comparison = compareOddsModels(snapshot);
 const walkForward = walkForwardValue(snapshot);
@@ -44,7 +45,7 @@ mkdirSync(outDir, { recursive: true });
 
 const round4 = (x: number) => Number(x.toFixed(4));
 const board = {
-  title: `Token Radar v6: WF median x${walkForward.median_actual_over_predicted.toFixed(2)} launch value, token odds Brier ${oddsValidation.brier.toFixed(3)}/AUC ${oddsValidation.auc.toFixed(3)} held-out, ${accounted.total} accounted (${accounted.pre_token_ranked} pre-token ranked, ${accounted.entity_gated} parent-token-live excluded), farm net $/hr with bootstrap rank ranges`,
+  title: `Token Radar v7: WF median x${walkForward.median_actual_over_predicted.toFixed(2)} launch value, token odds Brier ${oddsValidation.brier.toFixed(3)}/AUC ${oddsValidation.auc.toFixed(3)} held-out, family-grouped AUC ${strictOdds.grouped_auc.toFixed(3)} stress test, ${accounted.total} accounted (${accounted.pre_token_ranked} pre-token ranked, ${accounted.entity_gated} parent-token-live excluded), farm net $/hr with bootstrap rank ranges and pool sensitivity`,
   as_of: snapshot.as_of,
   source: snapshot.source,
   floor_usd: snapshot.floor_usd,
@@ -93,6 +94,20 @@ const board = {
       predicted: round4(c.predicted), observed: round4(c.observed),
     })),
     note: 'Validates discrimination on recorded token status in this snapshot, not a future launch date.',
+    strict: {
+      method: 'family-grouped 10-fold (slug-root groups never split across folds, 615 groups) and temporal cohort split (train first tracked <=2023, test >=2024), model refit and aggregates rebuilt from the training side only; ECE and calibration slope from grouped out-of-fold predictions',
+      grouped_n: strictOdds.grouped_n,
+      grouped_groups: strictOdds.grouped_groups,
+      grouped_brier: round4(strictOdds.grouped_brier),
+      grouped_auc: round4(strictOdds.grouped_auc),
+      grouped_ece: round4(strictOdds.grouped_ece),
+      calibration_slope: round4(strictOdds.calibration_slope),
+      temporal_train_n: strictOdds.temporal_train_n,
+      temporal_test_n: strictOdds.temporal_test_n,
+      temporal_brier: round4(strictOdds.temporal_brier),
+      temporal_auc: round4(strictOdds.temporal_auc),
+      note: 'Grouped AUC is the honest new-family estimate: sibling share cannot help when no sibling was trained on. Temporal AUC is weak because pre-2024 tracked protocols are mostly token-bearing, a cohort shift the board states rather than hides.',
+    },
   },
   odds_comparison_v6_vs_v51: {
     method: 'paired repeated stratified 10-fold CV, 10 seeded repeats, identical folds for v6 (lambda 20, peer-context features) and v5.1 (lambda 5, 7 features); paired bootstrap 1000 resamples of pooled out-of-fold predictions for the AUC difference interval; v6 features and lambda chosen on separate repeated CV',
@@ -111,6 +126,7 @@ const board = {
     reps: 200,
   },
   farm_assumptions: FARM_ASSUMPTIONS,
+  farm_sensitivity: farmSensitivity(rows),
   verdict_counts: {
     farm: rows.filter((r) => r.verdict === 'farm').length,
     watch: rows.filter((r) => r.verdict === 'watch').length,
@@ -222,6 +238,15 @@ const data = {
     baseBrier: Number(oddsValidation.base_brier.toFixed(3)),
     auc: Number(oddsValidation.auc.toFixed(3)),
   },
+  strict: {
+    groupedAuc: Number(strictOdds.grouped_auc.toFixed(3)),
+    groupedBrier: Number(strictOdds.grouped_brier.toFixed(3)),
+    ece: Number(strictOdds.grouped_ece.toFixed(3)),
+    slope: Number(strictOdds.calibration_slope.toFixed(2)),
+    temporalAuc: Number(strictOdds.temporal_auc.toFixed(3)),
+    temporalTestN: strictOdds.temporal_test_n,
+  },
+  sensitivity: farmSensitivity(rows).map((s) => [s.pool_share, s.farm, s.watch]),
   comparison: {
     auc6: Number(comparison.auc_v6_mean.toFixed(3)),
     auc51: Number(comparison.auc_v51_mean.toFixed(3)),
